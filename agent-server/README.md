@@ -1,0 +1,180 @@
+# RustDevice Agent Server (port 21122)
+
+`rustdevice-agent-server` is the RustDevice control hub on service port **21122**.
+It complements the existing `hbbs` / `hbbr` rendezvous and relay servers; it is a separate crate so
+it can be built and deployed without changing the existing RustDesk-compatible server processes.
+
+The hub implements the DSH and delegated-control work described in the RustDevice requirements:
+
+- devices keep an outbound WebSocket to the hub and register as a `client` (the RustDevice app) or
+  a `dsh` bridge (the companion `rustdevice-dsh-bridge` project that owns the local DeepSeek
+  Harness connection);
+- the current device can ask the hub to tell another device to control a chosen peer. The target
+  device, not the current device, starts the RustDesk connection. The same path is used to let a
+  target device control the current device (the current device shares itself outward);
+- the hub records which devices have registered a DSH bridge and relays their local DeepSeek Harness
+  web UI under `/dsh/<device-id>/` (HTTP + the `/api/remote.mux` WebSocket). The companion bridge
+  project is [`rustdevice-dsh-bridge`](../../rustdevice-dsh-bridge).
+
+## Build and run
+
+```bash
+cd rustdevice-server/agent-server
+cargo build --release
+RUSTDEVICE_AGENT_TOKEN='change-this-secret' ./target/release/rustdevice-agent-server \
+  --bind 0.0.0.0 --port 21122
+```
+
+For a local-only test (loopback, token optional):
+
+```bash
+cargo run -- --bind 127.0.0.1 --port 21122
+```
+
+The server refuses to bind a non-loopback address without `--token` or
+`RUSTDEVICE_AGENT_TOKEN`. Put the port behind TLS/WireGuard or a TLS-terminating reverse proxy
+before exposing it to untrusted networks.
+
+The current server's `hbbs` dependency graph cannot be built in the development environment because
+some of its Git dependencies are unreachable; this crate deliberately uses crates.io dependencies
+and has its own workspace so it can still be built and tested independently.
+
+## API
+
+All `/api/*` calls use `Authorization: Bearer <token>` when a token is configured.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /health` | Public liveness response |
+| `GET /api/devices` | Registered devices, roles and capabilities |
+| `GET /api/dsh` | Devices that have registered a DSH bridge |
+| `GET /api/delegated` | Active delegated-control sessions tracked by the hub; optional `?fromDevice=<id>` filter for coordinator reconnect restoration |
+| `POST /api/control` | Signal a target device to control a peer |
+| `WS /ws/agent` | Device agent registration and control-request delivery |
+| `GET /dsh/<device-id>/?token=<hub-token>` | DSH web UI relay entry; exchanges the hub token for an HttpOnly `rustdevice_dsh` cookie |
+| `/dsh/<device-id>/...` | Relayed DSH HTTP responses and static assets |
+| `WS /dsh/<device-id>/api/remote.mux` | Relayed DSH WebSocket stream |
+
+### Agent socket
+
+```
+WS /ws/agent?device_id=<id>&role=client|dsh&token=<token>&name=<display-name>
+```
+
+After the upgrade the hub sends `hello_ack`:
+
+```json
+{"type":"hello_ack","deviceId":"…","connectionId":"…","role":"client","serverTime":0}
+```
+
+A device may keep one connection per role. A newer connection for the same device and role
+replaces the older one.
+
+### Delegated control
+
+The current device (the coordinator) calls:
+
+```http
+POST /api/control
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{"fromDevice":"current-id","targetDevice":"controller-id","peerId":"controlled-id","mode":"both"}
+```
+
+The hub sends to the **target controller's** `client` socket:
+
+```json
+{"type":"control_request","requestId":"…","fromDevice":"current-id","targetDevice":"controller-id","peerId":"controlled-id","mode":"both"}
+```
+
+The target RustDevice client is expected to call its normal RustDesk connect path for `peerId`.
+It reports progress with `control_result` frames:
+
+```json
+{"type":"control_result","requestId":"…","status":"started","fromDevice":"current-id","targetDevice":"controller-id","peerId":"controlled-id","mode":"both"}
+```
+
+- `started` moves the request into the active session table (`GET /api/delegated`) and the hub sends
+  the coordinator's `client` socket:
+  `{"type":"delegated_session","requestId":"…","fromDevice":"…","targetDevice":"…","peerId":"…","mode":"both","status":"started"}`.
+- `ended` removes the session and forwards the same notification with `status: "ended"`.
+- `failed` / `unsupported` remove any pending session and forward that status plus `error`.
+- If the target's `client` socket disconnects while a session is active, the hub ends its sessions
+  and notifies the coordinator; pending requests that never started fail with `target disconnected`.
+  If the coordinator disconnects, its sessions/pending requests are dropped silently.
+- A coordinator may receive a failure notification before its own `POST /api/control` response; the
+  RustDevice client tracks this race so a failed link is not re-added.
+- The target client polls its local session every two seconds and re-reports active sessions as
+  `started` after a reconnect; the hub can rebuild sessions from the result's device/peer fields.
+- A coordinator that reconnects/restarts queries `GET /api/delegated?fromDevice=<own-id>` and
+  rebuilds its delegated links from the returned sessions. Already ended requests are tombstoned
+  client-side so a restore snapshot that raced an end notification is ignored.
+
+This means the current device only signals the controller; it does not itself control the target
+controller. Dragging a remote device card to another remote device, or from the current device to a
+remote device, uses this path in the RustDevice client.
+
+### DSH presence and web relay
+
+A DSH bridge connects with `role=dsh` (see `rustdevice-dsh-bridge`, which owns the local DSH process
+or attaches to one using its launch URL). Its device appears in `GET /api/dsh`.
+
+The hub relays the bridge's local DSH UI:
+
+```text
+http://<hub>:21122/dsh/<device-id>/?token=<hub-token>
+```
+
+- The first request validates the hub token, sets `rustdevice_dsh` (HttpOnly, scoped to `/dsh`,
+  12h), and redirects to the clean `/dsh/<id>/` path. Later page/asset/API/WebSocket requests use
+  that cookie; a bare `/dsh/<id>/` without it is rejected. Restarting the hub invalidates these
+  in-memory relay sessions, so reload the page after a hub restart.
+- The hub strips the `/dsh/<device-id>` prefix and consumes the hub `token` query before forwarding
+  to the bridge. DSH sees normal origin-root paths (`/`, `/api/...`) and its own launch token is
+  never exposed to controllers.
+- The bridge injects its private DSH auth cookie and local DSH origin. Remote browser cookies are
+  not forwarded to DSH.
+- `manifest.webmanifest` and favicon/apple-touch icons are allowed unauthenticated because browsers
+  fetch the manifest without credentials and DSH serves this metadata publicly.
+- The browser address bar shows the clean `/dsh/<id>/` URL; the hub token only appears in the initial
+  request that performs the cookie exchange.
+- `POST /api/control` remains a separate API for the delegated RustDesk control signal.
+
+The relay is verified against the real local DSH install using headless Chrome: the page loaded with
+title `DeepSeek Harness`, all static assets and `/api/*` calls returned 200, and `/api/remote.mux`
+carried DSH stream traffic. Browser requests showed no errors after the manifest allowance.
+
+### Limitations
+
+- Only the `/api/remote.mux` WebSocket is relayed. Other DSH WebSocket endpoints (for example a
+  future terminal stream) would need explicit routes.
+- HTTP bodies are base64 JSON over the agent WebSocket; uploads are buffered and not optimized.
+- Browser UI actions that rely on DSH's OAuth callback/origin (external account login) may need
+  additional allowed authorities on the DSH host; the default local/chat UI works through the relay.
+- The hub token is shared by agents and the browser relay entry. Rotate it like a server credential.
+
+## Manual smoke test
+
+```bash
+node scripts/smoke.mjs ws://127.0.0.1:21122 <token>
+```
+
+The script connects client agents for a target and a coordinator plus a `dsh` agent, verifies the
+device lists, sends a control request, checks delivery, and exercises `started`/`ended`
+notifications, `/api/delegated` (including the `fromDevice` filter), target-disconnect cleanup and a `failed` result. For the DSH web
+relay, run the bridge's `scripts/relay-smoke.mjs` (or load the URL in a browser) as described in its
+README.
+
+## Status
+
+This project implements presence, delegated-control signalling with in-memory session tracking, and
+the DSH web relay. Remaining work:
+
+- delegated sessions are in memory only: a hub restart drops them and relies on the target agent
+  re-reporting active sessions after reconnect;
+- Android/iOS targets can present the session when their app UI/navigator is alive; they report
+  `unsupported` when the UI is unavailable (no pure-background window launch);
+- deployment integration alongside `hbbs`/`hbbr` (for example a systemd unit or a child process);
+- the DSH bridge is a separate Node project rather than a DSH plugin (it needs the launch token or
+  owns the DSH process).

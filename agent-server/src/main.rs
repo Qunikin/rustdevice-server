@@ -1,0 +1,1472 @@
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    body::{Body, Bytes},
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        OriginalUri, Path, Query, State,
+    },
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
+    response::{IntoResponse, Json, Redirect, Response},
+    routing::{any, get, post},
+    Router,
+};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+const DEFAULT_PORT: u16 = 21122;
+const DSH_SESSION_COOKIE: &str = "rustdevice_dsh";
+const DSH_SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+const RELAY_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const RELAY_WS_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+const REQUEST_HEADERS_SKIPPED: &[&str] = &[
+    "host",
+    "connection",
+    "upgrade",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "accept-encoding",
+    "cookie",
+    "origin",
+    "referer",
+];
+const RESPONSE_HEADERS_SKIPPED: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "content-length",
+    "content-encoding",
+    "set-cookie",
+];
+
+#[derive(Clone)]
+struct Config {
+    bind: IpAddr,
+    port: u16,
+    token: Option<String>,
+}
+
+struct AppState {
+    token: Option<String>,
+    registry: Mutex<Registry>,
+    relay: RelayState,
+    control_requests: Mutex<HashMap<String, ControlRecord>>,
+    delegated_sessions: Mutex<HashMap<String, ControlRecord>>,
+}
+
+/// A delegated-control request, tracked from the coordinator POST to the target's started session.
+#[derive(Clone)]
+struct ControlRecord {
+    request_id: String,
+    from_device: String,
+    target_device: String,
+    peer_id: String,
+    mode: String,
+    created_at: u64,
+}
+
+#[derive(Default)]
+struct RelayState {
+    pending_http: Mutex<HashMap<String, oneshot::Sender<RelayHttpResponse>>>,
+    ws_sessions: Mutex<HashMap<String, (String, mpsc::UnboundedSender<Value>)>>,
+    sessions: Mutex<HashMap<String, Instant>>,
+}
+
+#[derive(Default)]
+struct Registry {
+    devices: HashMap<String, DeviceEntry>,
+}
+
+struct DeviceEntry {
+    name: String,
+    roles: HashMap<String, RoleConnection>,
+}
+
+struct RoleConnection {
+    connection_id: String,
+    tx: mpsc::UnboundedSender<String>,
+}
+
+struct RelayHttpResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceSummary {
+    device_id: String,
+    name: String,
+    roles: Vec<String>,
+    capabilities: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct AgentQuery {
+    device_id: String,
+    token: Option<String>,
+    role: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ControlRequest {
+    from_device: String,
+    target_device: String,
+    peer_id: String,
+    mode: Option<String>,
+}
+
+type ApiError = (StatusCode, Json<Value>);
+type ApiResult = Result<Json<Value>, ApiError>;
+
+fn main() {
+    let config = match parse_config() {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("rustdevice-agent-server: {err}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(err) = run(config) {
+        eprintln!("rustdevice-agent-server: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run(config: Config) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("failed to start tokio runtime: {err}"))?;
+    runtime.block_on(async move {
+        let addr = SocketAddr::new(config.bind, config.port);
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|err| format!("failed to bind {addr}: {err}"))?;
+        let token_enabled = config.token.is_some();
+        let state = Arc::new(AppState {
+            token: config.token,
+            registry: Mutex::new(Registry::default()),
+            relay: RelayState::default(),
+            control_requests: Mutex::new(HashMap::new()),
+            delegated_sessions: Mutex::new(HashMap::new()),
+        });
+        let app = app(state);
+        println!(
+            "rustdevice-agent-server {} listening on http://{} (token {})",
+            env!("CARGO_PKG_VERSION"),
+            addr,
+            if token_enabled {
+                "required"
+            } else {
+                "disabled"
+            }
+        );
+        axum::serve(listener, app)
+            .await
+            .map_err(|err| format!("server error: {err}"))
+    })
+}
+
+fn app(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/api/devices", get(list_devices))
+        .route("/api/dsh", get(list_dsh))
+        .route("/api/delegated", get(list_delegated))
+        .route("/api/control", post(send_control))
+        .route("/ws/agent", get(ws_agent))
+        .route("/dsh/:device_id", get(dsh_redirect))
+        .route("/dsh/:device_id/", any(dsh_proxy_root))
+        .route("/dsh/:device_id/api/remote.mux", get(dsh_ws))
+        .route("/dsh/:device_id/*path", any(dsh_proxy))
+        .with_state(state)
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let devices = state
+        .registry
+        .lock()
+        .map(|registry| registry.devices.len())
+        .unwrap_or(0);
+    let dsh = device_summaries(&state)
+        .into_iter()
+        .filter(|device| device.roles.iter().any(|role| role == "dsh"))
+        .count();
+    Json(json!({
+        "ok": true,
+        "service": "rustdevice-agent-server",
+        "version": env!("CARGO_PKG_VERSION"),
+        "devices": devices,
+        "dsh": dsh,
+    }))
+}
+
+async fn list_devices(headers: HeaderMap, State(state): State<Arc<AppState>>) -> ApiResult {
+    if !is_authorized(&state, bearer_token(&headers)) {
+        return Err(unauthorized());
+    }
+    let devices = device_summaries(&state);
+    Ok(Json(json!({ "devices": devices })))
+}
+
+async fn list_dsh(headers: HeaderMap, State(state): State<Arc<AppState>>) -> ApiResult {
+    if !is_authorized(&state, bearer_token(&headers)) {
+        return Err(unauthorized());
+    }
+    let devices: Vec<DeviceSummary> = device_summaries(&state)
+        .into_iter()
+        .filter(|device| device.roles.iter().any(|role| role == "dsh"))
+        .collect();
+    Ok(Json(json!({ "devices": devices })))
+}
+
+async fn send_control(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ControlRequest>,
+) -> ApiResult {
+    if !is_authorized(&state, bearer_token(&headers)) {
+        return Err(unauthorized());
+    }
+    let from = request.from_device.trim();
+    let target = request.target_device.trim();
+    let peer = request.peer_id.trim();
+    if from.is_empty() || target.is_empty() || peer.is_empty() {
+        return Err(bad_request(
+            "fromDevice, targetDevice and peerId are required",
+        ));
+    }
+    let mode = request.mode.unwrap_or_else(|| "both".to_owned());
+    if !matches!(mode.as_str(), "screen" | "audio" | "both") {
+        return Err(bad_request("mode must be screen, audio or both"));
+    }
+
+    let request_id = Uuid::new_v4().to_string();
+    let payload = json!({
+        "type": "control_request",
+        "requestId": request_id,
+        "fromDevice": from,
+        "targetDevice": target,
+        "peerId": peer,
+        "mode": mode,
+    })
+    .to_string();
+
+    let sender = role_sender(&state, target, "client");
+    let Some((connection_id, tx)) = sender else {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "target_not_connected" })),
+        ));
+    };
+    let record = ControlRecord {
+        request_id: request_id.clone(),
+        from_device: from.to_owned(),
+        target_device: target.to_owned(),
+        peer_id: peer.to_owned(),
+        mode: mode.clone(),
+        created_at: now_secs(),
+    };
+    if let Ok(mut requests) = state.control_requests.lock() {
+        let now = now_secs();
+        // Drop stale pending requests (target never answered).
+        requests.retain(|_, item| now.saturating_sub(item.created_at) < 600);
+        requests.insert(request_id.clone(), record);
+    }
+    if tx.send(payload).is_err() {
+        if let Ok(mut requests) = state.control_requests.lock() {
+            requests.remove(&request_id);
+        }
+        unregister(&state, target, "client", &connection_id);
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "target_not_connected" })),
+        ));
+    }
+    println!(
+        "[control] request {request_id} from {from} targets {target} to control {peer} ({mode})"
+    );
+    Ok(Json(json!({
+        "requestId": request_id,
+        "delivered": true,
+        "targetDevice": target,
+    })))
+}
+
+async fn list_delegated(
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    State(state): State<Arc<AppState>>,
+) -> ApiResult {
+    if !is_authorized(&state, bearer_token(&headers)) {
+        return Err(unauthorized());
+    }
+    let from_filter = query
+        .get("fromDevice")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty());
+    let mut sessions: Vec<Value> = state
+        .delegated_sessions
+        .lock()
+        .map(|sessions| {
+            sessions
+                .values()
+                .filter(|record| {
+                    from_filter
+                        .map(|from| record.from_device == from)
+                        .unwrap_or(true)
+                })
+                .map(|record| {
+                    json!({
+                        "requestId": record.request_id,
+                        "fromDevice": record.from_device,
+                        "targetDevice": record.target_device,
+                        "peerId": record.peer_id,
+                        "mode": record.mode,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    sessions.sort_by(|a, b| {
+        a.get("requestId")
+            .and_then(Value::as_str)
+            .cmp(&b.get("requestId").and_then(Value::as_str))
+    });
+    Ok(Json(json!({ "sessions": sessions })))
+}
+
+async fn ws_agent(
+    ws: WebSocketUpgrade,
+    Query(query): Query<AgentQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    if !is_authorized(&state, query.token.as_deref()) {
+        return unauthorized().into_response();
+    }
+    let device_id = query.device_id.trim();
+    if device_id.is_empty() || device_id.len() > 128 {
+        return bad_request("deviceId is required").into_response();
+    }
+    let role = query.role.unwrap_or_else(|| "client".to_owned());
+    if role != "client" && role != "dsh" {
+        return bad_request("role must be client or dsh").into_response();
+    }
+    let name = query
+        .name
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| device_id.to_owned());
+    let device_id = device_id.to_owned();
+    ws.on_upgrade(move |socket| handle_agent(socket, state, device_id, name, role))
+}
+
+async fn handle_agent(
+    socket: WebSocket,
+    state: Arc<AppState>,
+    device_id: String,
+    name: String,
+    role: String,
+) {
+    let connection_id = Uuid::new_v4().to_string();
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    {
+        let mut registry = match state.registry.lock() {
+            Ok(registry) => registry,
+            Err(_) => return,
+        };
+        let entry = registry
+            .devices
+            .entry(device_id.clone())
+            .or_insert_with(|| DeviceEntry {
+                name: name.clone(),
+                roles: HashMap::new(),
+            });
+        if !name.is_empty() {
+            entry.name = name;
+        }
+        entry.roles.insert(
+            role.clone(),
+            RoleConnection {
+                connection_id: connection_id.clone(),
+                tx: tx.clone(),
+            },
+        );
+    }
+
+    let ack = json!({
+        "type": "hello_ack",
+        "deviceId": device_id,
+        "connectionId": connection_id,
+        "role": role,
+        "serverTime": now_secs(),
+    });
+    let _ = tx.send(ack.to_string());
+    drop(tx);
+    println!(
+        "[agent] connected device={} role={} connection={}",
+        device_id, role, connection_id
+    );
+
+    let (mut sink, mut stream) = socket.split();
+    loop {
+        tokio::select! {
+            outgoing = rx.recv() => {
+                match outgoing {
+                    Some(text) => {
+                        if sink.send(Message::Text(text)).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            incoming = stream.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => dispatch_agent_message(&state, &device_id, &role, &text),
+                    Some(Ok(Message::Ping(payload))) => {
+                        if sink.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {}
+                    Some(Err(_)) => break,
+                }
+            }
+        }
+    }
+
+    unregister(&state, &device_id, &role, &connection_id);
+    println!(
+        "[agent] disconnected device={} role={} connection={}",
+        device_id, role, connection_id
+    );
+}
+
+fn control_record_from_value(request_id: &str, value: &Value) -> Option<ControlRecord> {
+    let from = value
+        .get("fromDevice")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let target = value
+        .get("targetDevice")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let peer = value
+        .get("peerId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if from.is_empty() || target.is_empty() || peer.is_empty() {
+        return None;
+    }
+    Some(ControlRecord {
+        request_id: request_id.to_owned(),
+        from_device: from.to_owned(),
+        target_device: target.to_owned(),
+        peer_id: peer.to_owned(),
+        mode: value
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("both")
+            .to_owned(),
+        created_at: now_secs(),
+    })
+}
+
+fn lookup_control_record(state: &AppState, request_id: &str) -> Option<ControlRecord> {
+    state
+        .control_requests
+        .lock()
+        .ok()
+        .and_then(|requests| requests.get(request_id).cloned())
+        .or_else(|| {
+            state
+                .delegated_sessions
+                .lock()
+                .ok()
+                .and_then(|sessions| sessions.get(request_id).cloned())
+        })
+}
+
+fn notify_delegated_session(
+    state: &AppState,
+    record: &ControlRecord,
+    status: &str,
+    error: Option<&str>,
+) {
+    let mut message = json!({
+        "type": "delegated_session",
+        "requestId": record.request_id,
+        "fromDevice": record.from_device,
+        "targetDevice": record.target_device,
+        "peerId": record.peer_id,
+        "mode": record.mode,
+        "status": status,
+    });
+    if let Some(error) = error {
+        message["error"] = json!(error);
+    }
+    let delivered = send_to_role(state, &record.from_device, "client", message.to_string());
+    println!(
+        "[control] session {status} request={} source={} target={} coordinator={} notified={delivered}",
+        record.request_id, record.peer_id, record.target_device, record.from_device
+    );
+}
+
+fn handle_control_result(state: &AppState, device_id: &str, role: &str, value: &Value) {
+    let request_id = value
+        .get("requestId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let status = value.get("status").and_then(Value::as_str).unwrap_or("?");
+    if request_id.is_empty() {
+        println!("[control] {device_id}/{role} result without requestId");
+        return;
+    }
+    let record = lookup_control_record(state, request_id)
+        .or_else(|| control_record_from_value(request_id, value));
+    let Some(record) = record else {
+        println!("[control] {device_id}/{role} result for unknown request {request_id}: {status}");
+        return;
+    };
+    if record.target_device != device_id {
+        println!(
+            "[control] ignoring result from {device_id}/{role} for target {} request {request_id}: {status}",
+            record.target_device
+        );
+        return;
+    }
+    let error = value.get("error").and_then(Value::as_str);
+    match status {
+        "started" => {
+            let already_started = state
+                .delegated_sessions
+                .lock()
+                .map(|mut sessions| {
+                    if sessions.contains_key(request_id) {
+                        true
+                    } else {
+                        sessions.insert(request_id.to_owned(), record.clone());
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if let Ok(mut requests) = state.control_requests.lock() {
+                requests.remove(request_id);
+            }
+            if !already_started {
+                notify_delegated_session(state, &record, "started", None);
+            }
+        }
+        "ended" => {
+            let existed = state
+                .delegated_sessions
+                .lock()
+                .map(|mut sessions| sessions.remove(request_id).is_some())
+                .unwrap_or(false);
+            if let Ok(mut requests) = state.control_requests.lock() {
+                requests.remove(request_id);
+            }
+            if existed {
+                notify_delegated_session(state, &record, "ended", error);
+            } else {
+                println!(
+                    "[control] {device_id}/{role} ended unknown/untracked session {request_id}"
+                );
+            }
+        }
+        "failed" | "unsupported" => {
+            if let Ok(mut requests) = state.control_requests.lock() {
+                requests.remove(request_id);
+            }
+            if let Ok(mut sessions) = state.delegated_sessions.lock() {
+                sessions.remove(request_id);
+            }
+            notify_delegated_session(state, &record, status, error);
+            println!("[control] {device_id}/{role} result for {request_id}: {status}");
+        }
+        other => println!("[control] {device_id}/{role} result for {request_id}: {other}"),
+    }
+}
+
+fn cleanup_delegated_on_disconnect(state: &AppState, device_id: &str) {
+    let mut notifications: Vec<(ControlRecord, &'static str, Option<String>)> = Vec::new();
+    if let Ok(mut sessions) = state.delegated_sessions.lock() {
+        let target_ids: Vec<String> = sessions
+            .iter()
+            .filter(|(_, record)| record.target_device == device_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in target_ids {
+            if let Some(record) = sessions.remove(&id) {
+                notifications.push((record, "ended", None));
+            }
+        }
+        // The coordinator went away: drop its sessions silently (it cannot receive notifications).
+        sessions.retain(|_, record| record.from_device != device_id);
+    }
+    if let Ok(mut requests) = state.control_requests.lock() {
+        requests.retain(|_, record| record.from_device != device_id);
+        let now = now_secs();
+        let stale: Vec<String> = requests
+            .iter()
+            .filter(|(_, record)| {
+                record.target_device == device_id || now.saturating_sub(record.created_at) >= 600
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale {
+            if let Some(record) = requests.remove(&id) {
+                if record.target_device == device_id {
+                    notifications.push((record, "failed", Some("target disconnected".to_owned())));
+                }
+            }
+        }
+    }
+    for (record, status, error) in notifications {
+        notify_delegated_session(state, &record, status, error.as_deref());
+    }
+}
+
+fn dispatch_agent_message(state: &AppState, device_id: &str, role: &str, text: &str) {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        println!("[agent] {device_id}/{role} sent non-JSON text");
+        return;
+    };
+    let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "control_result" => handle_control_result(state, device_id, role, &value),
+        "http_response" | "http_error" => {
+            deliver_http_response(state, device_id, role, &value, kind)
+        }
+        "ws_opened" | "ws_error" | "ws_frame" | "ws_close" => {
+            deliver_ws_message(state, &value);
+        }
+        other => println!("[agent] {device_id}/{role} message type {other}"),
+    }
+}
+
+fn deliver_http_response(state: &AppState, device_id: &str, role: &str, value: &Value, kind: &str) {
+    let Some(request_id) = value.get("requestId").and_then(Value::as_str) else {
+        println!("[relay] {device_id}/{role} {kind} without requestId");
+        return;
+    };
+    let response = if kind == "http_response" {
+        let status = value
+            .get("status")
+            .and_then(Value::as_u64)
+            .unwrap_or(502)
+            .min(u16::MAX as u64) as u16;
+        let headers = value
+            .get("headers")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let pair = item.as_array()?;
+                        let name = pair.first()?.as_str()?.to_owned();
+                        let value = pair.get(1)?.as_str()?.to_owned();
+                        Some((name, value))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let body = value
+            .get("body")
+            .and_then(Value::as_str)
+            .and_then(|data| BASE64.decode(data).ok())
+            .unwrap_or_default();
+        RelayHttpResponse {
+            status,
+            headers,
+            body,
+        }
+    } else {
+        let error = value
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("DSH relay failed");
+        RelayHttpResponse {
+            status: StatusCode::BAD_GATEWAY.as_u16(),
+            headers: vec![(
+                "content-type".to_owned(),
+                "text/plain; charset=utf-8".to_owned(),
+            )],
+            body: error.as_bytes().to_vec(),
+        }
+    };
+    let sender = state
+        .relay
+        .pending_http
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.remove(request_id));
+    match sender {
+        Some(sender) => {
+            let _ = sender.send(response);
+        }
+        None => println!("[relay] {device_id}/{role} late response for {request_id}"),
+    }
+}
+
+fn deliver_ws_message(state: &AppState, value: &Value) {
+    let Some(request_id) = value.get("requestId").and_then(Value::as_str) else {
+        return;
+    };
+    let sender = state
+        .relay
+        .ws_sessions
+        .lock()
+        .ok()
+        .and_then(|sessions| sessions.get(request_id).map(|(_, tx)| tx.clone()));
+    if let Some(sender) = sender {
+        let _ = sender.send(value.clone());
+    }
+}
+
+fn role_sender(
+    state: &AppState,
+    device_id: &str,
+    role: &str,
+) -> Option<(String, mpsc::UnboundedSender<String>)> {
+    let registry = state.registry.lock().ok()?;
+    registry
+        .devices
+        .get(device_id)
+        .and_then(|device| device.roles.get(role))
+        .map(|connection| (connection.connection_id.clone(), connection.tx.clone()))
+}
+
+fn send_to_role(state: &AppState, device_id: &str, role: &str, payload: String) -> bool {
+    let Some((connection_id, tx)) = role_sender(state, device_id, role) else {
+        return false;
+    };
+    if tx.send(payload).is_err() {
+        unregister(state, device_id, role, &connection_id);
+        return false;
+    }
+    true
+}
+
+fn unregister(state: &AppState, device_id: &str, role: &str, connection_id: &str) {
+    let Ok(mut registry) = state.registry.lock() else {
+        return;
+    };
+    let removed = {
+        let Some(entry) = registry.devices.get_mut(device_id) else {
+            return;
+        };
+        let matches = entry
+            .roles
+            .get(role)
+            .map(|connection| connection.connection_id == connection_id)
+            .unwrap_or(false);
+        if matches {
+            entry.roles.remove(role);
+        }
+        matches
+    };
+    if !removed {
+        // A stale close event for a connection that has already been replaced must not clean up
+        // the newer connection's relay or delegated state.
+        return;
+    }
+    if registry
+        .devices
+        .get(device_id)
+        .map(|entry| entry.roles.is_empty())
+        .unwrap_or(false)
+    {
+        registry.devices.remove(device_id);
+    }
+    drop(registry);
+
+    if role == "dsh" {
+        if let Ok(mut sessions) = state.relay.ws_sessions.lock() {
+            let stale: Vec<String> = sessions
+                .iter()
+                .filter(|(_, (owner, _))| owner == device_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in stale {
+                if let Some((_, tx)) = sessions.remove(&id) {
+                    let _ = tx.send(json!({
+                        "type": "ws_close",
+                        "requestId": id,
+                        "code": 1011,
+                        "reason": "DSH bridge disconnected",
+                    }));
+                }
+            }
+        }
+    }
+    if role == "client" {
+        cleanup_delegated_on_disconnect(state, device_id);
+    }
+}
+
+fn device_summaries(state: &AppState) -> Vec<DeviceSummary> {
+    let Ok(registry) = state.registry.lock() else {
+        return Vec::new();
+    };
+    let mut devices: Vec<DeviceSummary> = registry
+        .devices
+        .iter()
+        .map(|(device_id, entry)| {
+            let mut roles: Vec<String> = entry.roles.keys().cloned().collect();
+            roles.sort();
+            let mut capabilities: Vec<String> = roles
+                .iter()
+                .map(|role| match role.as_str() {
+                    "client" => "control".to_owned(),
+                    "dsh" => "dsh".to_owned(),
+                    other => other.to_owned(),
+                })
+                .collect();
+            capabilities.sort();
+            capabilities.dedup();
+            DeviceSummary {
+                device_id: device_id.clone(),
+                name: entry.name.clone(),
+                roles,
+                capabilities,
+            }
+        })
+        .collect();
+    devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    devices
+}
+
+// ---------------------------------------------------------------------------
+// DSH web relay
+// ---------------------------------------------------------------------------
+
+async fn dsh_redirect(
+    Path(device_id): Path<String>,
+    OriginalUri(uri): OriginalUri,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    if !is_authorized(&state, bearer_token_from_uri_query(&uri)) {
+        return dsh_unauthorized();
+    }
+    let mut target = format!("/dsh/{device_id}/");
+    if let Some(query) = uri.query() {
+        target.push('?');
+        target.push_str(query);
+    }
+    Redirect::to(&target).into_response()
+}
+
+async fn dsh_proxy_root(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    OriginalUri(uri): OriginalUri,
+    method: Method,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    proxy_dsh(state, device_id, uri, method, headers, query, body).await
+}
+
+async fn dsh_proxy(
+    State(state): State<Arc<AppState>>,
+    Path((device_id, _rest)): Path<(String, String)>,
+    OriginalUri(uri): OriginalUri,
+    method: Method,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    proxy_dsh(state, device_id, uri, method, headers, query, body).await
+}
+
+fn dsh_subpath(uri: &axum::http::Uri, device_id: &str) -> String {
+    let prefix = format!("/dsh/{device_id}");
+    let path = uri.path();
+    let rest = path.strip_prefix(&prefix).unwrap_or("/");
+    let rest = if rest.is_empty() { "/" } else { rest };
+    let Some(query) = uri.query().filter(|query| !query.is_empty()) else {
+        return rest.to_owned();
+    };
+    // The hub token is consumed here; DSH must never see a `token` query (it treats that as its
+    // own launch-token exchange and redirects instead of serving the app).
+    let filtered: Vec<&str> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter(|pair| pair.split_once('=').map(|(key, _)| key) != Some("token"))
+        .collect();
+    if filtered.is_empty() {
+        rest.to_owned()
+    } else {
+        format!("{rest}?{}", filtered.join("&"))
+    }
+}
+
+fn is_public_dsh_asset(path: &str) -> bool {
+    let bare = path.split('?').next().unwrap_or(path);
+    matches!(
+        bare,
+        "/manifest.webmanifest"
+            | "/favicon.ico"
+            | "/favicon.svg"
+            | "/favicon-dark.svg"
+            | "/apple-touch-icon.png"
+    )
+}
+
+async fn proxy_dsh(
+    state: Arc<AppState>,
+    device_id: String,
+    uri: axum::http::Uri,
+    method: Method,
+    headers: HeaderMap,
+    query: HashMap<String, String>,
+    body: Bytes,
+) -> Response {
+    let subpath = dsh_subpath(&uri, &device_id);
+    let set_cookie = match authorize_dsh(&state, &headers, &query) {
+        Ok(cookie) => cookie,
+        Err(response) => {
+            // Browsers fetch the web manifest without credentials; DSH itself serves this
+            // metadata publicly. Allow just that metadata so the relayed page has no 401 noise.
+            if method == Method::GET && is_public_dsh_asset(&subpath) {
+                None
+            } else {
+                return response;
+            }
+        }
+    };
+    if role_sender(&state, &device_id, "dsh").is_none() {
+        return dsh_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "DSH bridge is not connected for this device",
+        );
+    }
+
+    if let Some(cookie) = set_cookie.as_deref() {
+        if method == Method::GET || method == Method::HEAD {
+            // Exchange the hub token for the relay cookie and redirect to a clean URL, mirroring
+            // DSH's own launch-token exchange so the token does not stay in the address bar.
+            let location = format!("/dsh/{device_id}{subpath}");
+            let mut builder = Response::builder()
+                .status(StatusCode::SEE_OTHER)
+                .header(header::LOCATION, location)
+                .header(header::CACHE_CONTROL, "no-store")
+                .header(header::REFERRER_POLICY, "no-referrer")
+                .header(
+                    header::SET_COOKIE,
+                    format!("{DSH_SESSION_COOKIE}={cookie}; Path=/dsh; HttpOnly; SameSite=Lax; Max-Age=43200"),
+                );
+            if method == Method::HEAD {
+                builder = builder.header(header::CONTENT_LENGTH, "0");
+            }
+            return builder
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::SEE_OTHER.into_response());
+        }
+    }
+
+    let request_id = Uuid::new_v4().to_string();
+    let mut forward_headers: Vec<(String, String)> = Vec::new();
+    for (name, value) in headers.iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if REQUEST_HEADERS_SKIPPED.contains(&lower.as_str()) {
+            continue;
+        }
+        if let Ok(text) = value.to_str() {
+            forward_headers.push((lower, text.to_owned()));
+        }
+    }
+    let message = json!({
+        "type": "http_request",
+        "requestId": request_id,
+        "method": method.as_str(),
+        "path": subpath,
+        "headers": forward_headers,
+        "body": BASE64.encode(&body),
+    })
+    .to_string();
+
+    let (tx, rx) = oneshot::channel();
+    {
+        let Ok(mut pending) = state.relay.pending_http.lock() else {
+            return dsh_error(StatusCode::INTERNAL_SERVER_ERROR, "relay state unavailable");
+        };
+        pending.insert(request_id.clone(), tx);
+    }
+    if !send_to_role(&state, &device_id, "dsh", message) {
+        if let Ok(mut pending) = state.relay.pending_http.lock() {
+            pending.remove(&request_id);
+        }
+        return dsh_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "DSH bridge is not connected for this device",
+        );
+    }
+
+    let result = tokio::time::timeout(RELAY_HTTP_TIMEOUT, rx).await;
+    let result = match result {
+        Ok(Ok(response)) => response,
+        Ok(Err(_)) => {
+            return dsh_error(
+                StatusCode::BAD_GATEWAY,
+                "DSH bridge closed before responding",
+            )
+        }
+        Err(_) => {
+            if let Ok(mut pending) = state.relay.pending_http.lock() {
+                pending.remove(&request_id);
+            }
+            return dsh_error(StatusCode::GATEWAY_TIMEOUT, "DSH bridge timed out");
+        }
+    };
+
+    let status = StatusCode::from_u16(result.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut builder = Response::builder().status(status);
+    for (name, value) in result.headers.iter() {
+        let lower = name.to_ascii_lowercase();
+        if RESPONSE_HEADERS_SKIPPED.contains(&lower.as_str()) {
+            continue;
+        }
+        if let (Ok(header_name), Ok(header_value)) = (
+            HeaderName::from_bytes(lower.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            builder = builder.header(header_name, header_value);
+        }
+    }
+    if let Some(cookie) = set_cookie {
+        builder = builder.header(
+            header::SET_COOKIE,
+            format!(
+                "{DSH_SESSION_COOKIE}={cookie}; Path=/dsh; HttpOnly; SameSite=Lax; Max-Age=43200"
+            ),
+        );
+    }
+    let body = if method == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from(result.body)
+    };
+    builder.body(body).unwrap_or_else(|_| {
+        dsh_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to build relay response",
+        )
+    })
+}
+
+fn authorize_dsh(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+) -> Result<Option<String>, Response> {
+    let Some(expected) = state.token.as_deref() else {
+        return Ok(None);
+    };
+    if let Some(token) = query.get("token") {
+        if tokens_match(token, expected) {
+            let session_id = Uuid::new_v4().to_string();
+            if let Ok(mut sessions) = state.relay.sessions.lock() {
+                let now = Instant::now();
+                sessions.retain(|_, created| now.duration_since(*created) < DSH_SESSION_TTL);
+                sessions.insert(session_id.clone(), now);
+            }
+            return Ok(Some(session_id));
+        }
+    }
+    if let Some(cookie) = cookie_value(headers, DSH_SESSION_COOKIE) {
+        if let Ok(mut sessions) = state.relay.sessions.lock() {
+            let now = Instant::now();
+            sessions.retain(|_, created| now.duration_since(*created) < DSH_SESSION_TTL);
+            if sessions.contains_key(&cookie) {
+                return Ok(None);
+            }
+        }
+    }
+    Err(dsh_unauthorized())
+}
+
+fn authorize_dsh_ws(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+) -> bool {
+    let Some(expected) = state.token.as_deref() else {
+        return true;
+    };
+    if let Some(token) = query.get("token") {
+        if tokens_match(token, expected) {
+            return true;
+        }
+    }
+    if let Some(cookie) = cookie_value(headers, DSH_SESSION_COOKIE) {
+        if let Ok(mut sessions) = state.relay.sessions.lock() {
+            let now = Instant::now();
+            sessions.retain(|_, created| now.duration_since(*created) < DSH_SESSION_TTL);
+            if sessions.contains_key(&cookie) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let Some((key, value)) = part.trim().split_once('=') else {
+            continue;
+        };
+        if key.trim() == name {
+            return Some(value.trim().to_owned());
+        }
+    }
+    None
+}
+
+fn bearer_token_from_uri_query(uri: &axum::http::Uri) -> Option<&str> {
+    let query = uri.query()?;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        if key == "token" {
+            return Some(value);
+        }
+    }
+    None
+}
+
+async fn dsh_ws(
+    ws: WebSocketUpgrade,
+    Path(device_id): Path<String>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    if !authorize_dsh_ws(&state, &headers, &query) {
+        return dsh_unauthorized();
+    }
+    if role_sender(&state, &device_id, "dsh").is_none() {
+        return dsh_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "DSH bridge is not connected for this device",
+        );
+    }
+    let state2 = state.clone();
+    ws.on_upgrade(move |socket| handle_dsh_ws(socket, state2, device_id, uri, headers))
+}
+
+async fn handle_dsh_ws(
+    socket: WebSocket,
+    state: Arc<AppState>,
+    device_id: String,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) {
+    let request_id = Uuid::new_v4().to_string();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    {
+        let Ok(mut sessions) = state.relay.ws_sessions.lock() else {
+            return;
+        };
+        sessions.insert(request_id.clone(), (device_id.clone(), tx.clone()));
+    }
+
+    let mut forward_headers: Vec<(String, String)> = Vec::new();
+    for (name, value) in headers.iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if REQUEST_HEADERS_SKIPPED.contains(&lower.as_str()) {
+            continue;
+        }
+        if let Ok(text) = value.to_str() {
+            forward_headers.push((lower, text.to_owned()));
+        }
+    }
+    let open_message = json!({
+        "type": "ws_open",
+        "requestId": request_id,
+        "path": dsh_subpath(&uri, &device_id),
+        "headers": forward_headers,
+    })
+    .to_string();
+    if !send_to_role(&state, &device_id, "dsh", open_message) {
+        cleanup_ws_session(&state, &request_id);
+        let _ = socket.close().await;
+        return;
+    }
+
+    let (mut sink, mut stream) = socket.split();
+    let opened = tokio::time::timeout(RELAY_WS_OPEN_TIMEOUT, rx.recv()).await;
+    match opened {
+        Ok(Some(value)) if value.get("type").and_then(Value::as_str) == Some("ws_opened") => {}
+        Ok(Some(value)) => {
+            let reason = value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("DSH bridge could not open WebSocket");
+            println!("[relay] {device_id} ws open failed: {reason}");
+            cleanup_ws_session(&state, &request_id);
+            let _ = sink.send(Message::Close(None)).await;
+            return;
+        }
+        _ => {
+            cleanup_ws_session(&state, &request_id);
+            let _ = sink.send(Message::Close(None)).await;
+            return;
+        }
+    }
+
+    let bridge_tx = role_sender(&state, &device_id, "dsh").map(|(_, tx)| tx);
+    loop {
+        tokio::select! {
+            incoming = stream.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Some(tx) = &bridge_tx {
+                            let _ = tx.send(json!({
+                                "type": "ws_frame",
+                                "requestId": request_id,
+                                "data": text,
+                                "binary": false,
+                            }).to_string());
+                        }
+                    }
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if let Some(tx) = &bridge_tx {
+                            let _ = tx.send(json!({
+                                "type": "ws_frame",
+                                "requestId": request_id,
+                                "data": BASE64.encode(&bytes),
+                                "binary": true,
+                            }).to_string());
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if sink.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                }
+            }
+            outgoing = rx.recv() => {
+                match outgoing {
+                    Some(value) => {
+                        match value.get("type").and_then(Value::as_str) {
+                            Some("ws_frame") => {
+                                let data = value.get("data").and_then(Value::as_str).unwrap_or("");
+                                let binary = value.get("binary").and_then(Value::as_bool).unwrap_or(false);
+                                let sent = if binary {
+                                    match BASE64.decode(data) {
+                                        Ok(bytes) => sink.send(Message::Binary(bytes)).await.is_ok(),
+                                        Err(_) => false,
+                                    }
+                                } else {
+                                    sink.send(Message::Text(data.to_owned())).await.is_ok()
+                                };
+                                if !sent {
+                                    break;
+                                }
+                            }
+                            Some("ws_close") => {
+                                let _ = sink.send(Message::Close(None)).await;
+                                break;
+                            }
+                            Some("ws_error") => {
+                                let _ = sink.send(Message::Close(None)).await;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    cleanup_ws_session(&state, &request_id);
+    if let Some(tx) = bridge_tx {
+        let _ = tx.send(
+            json!({
+                "type": "ws_close",
+                "requestId": request_id,
+                "code": 1000,
+                "reason": "",
+            })
+            .to_string(),
+        );
+    }
+}
+
+fn cleanup_ws_session(state: &AppState, request_id: &str) {
+    if let Ok(mut sessions) = state.relay.ws_sessions.lock() {
+        sessions.remove(request_id);
+    }
+}
+
+fn dsh_unauthorized() -> Response {
+    Response::builder()
+        .status(StatusCode::UNAUTHORIZED)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Body::from(
+            "RustDevice DSH relay: authentication required; open through RustDevice or add ?token=<hub-token>",
+        ))
+        .unwrap_or_else(|_| StatusCode::UNAUTHORIZED.into_response())
+}
+
+fn dsh_error(status: StatusCode, message: &str) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Body::from(message.to_owned()))
+        .unwrap_or_else(|_| status.into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Auth and config helpers
+// ---------------------------------------------------------------------------
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
+    value.strip_prefix("Bearer ")
+}
+
+fn is_authorized(state: &AppState, token: Option<&str>) -> bool {
+    match &state.token {
+        None => true,
+        Some(expected) => token
+            .map(|actual| tokens_match(actual, expected))
+            .unwrap_or(false),
+    }
+}
+
+fn tokens_match(actual: &str, expected: &str) -> bool {
+    let actual = actual.as_bytes();
+    let expected = expected.as_bytes();
+    if actual.len() != expected.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in actual.iter().zip(expected.iter()) {
+        diff |= left ^ right;
+    }
+    diff == 0
+}
+
+fn unauthorized() -> ApiError {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "unauthorized" })),
+    )
+}
+
+fn bad_request(message: &str) -> ApiError {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": message })))
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn parse_config() -> Result<Config, String> {
+    let mut bind = std::env::var("RUSTDEVICE_AGENT_BIND").unwrap_or_else(|_| "0.0.0.0".to_owned());
+    let mut port = std::env::var("RUSTDEVICE_AGENT_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(DEFAULT_PORT);
+    let mut token = std::env::var("RUSTDEVICE_AGENT_TOKEN")
+        .ok()
+        .filter(|value| !value.is_empty());
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print_help();
+                std::process::exit(0);
+            }
+            "--bind" => {
+                bind = args
+                    .next()
+                    .ok_or_else(|| "--bind requires an IP address".to_owned())?;
+            }
+            "--port" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--port requires a port".to_owned())?;
+                port = value
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid port: {value}"))?;
+            }
+            "--token" => {
+                token = args.next().filter(|value| !value.is_empty());
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+
+    let bind: IpAddr = if bind == "localhost" {
+        "127.0.0.1"
+            .parse()
+            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+    } else {
+        bind.parse()
+            .map_err(|_| format!("invalid bind address: {bind}"))?
+    };
+    if !bind.is_loopback() && token.is_none() {
+        return Err(
+            "RUSTDEVICE_AGENT_TOKEN or --token is required when binding a non-loopback address"
+                .to_owned(),
+        );
+    }
+    Ok(Config { bind, port, token })
+}
+
+fn print_help() {
+    println!(
+        "rustdevice-agent-server {}\n\n\
+RustDevice device-agent hub on port {DEFAULT_PORT}.\n\n\
+USAGE:\n  rustdevice-agent-server [--bind <ip>] [--port <port>] [--token <secret>]\n\n\
+OPTIONS:\n  --bind <ip>      Bind address (default 0.0.0.0 or RUSTDEVICE_AGENT_BIND)\n  --port <port>    Listen port (default 21122 or RUSTDEVICE_AGENT_PORT)\n  --token <secret> Shared agent token (required for non-loopback bind; also RUSTDEVICE_AGENT_TOKEN)\n  -h, --help       Show this help\n\n\
+ENDPOINTS:\n  GET  /health\n  GET  /api/devices\n  GET  /api/dsh\n  POST /api/control\n  WS   /ws/agent?device_id=...&role=client|dsh&token=...&name=...\n  GET  /dsh/<device_id>/?token=<hub-token>   (DSH web UI relay; sets a DSH relay cookie)\n  WS   /dsh/<device_id>/api/remote.mux      (DSH WebSocket relay)\n",
+        env!("CARGO_PKG_VERSION")
+    );
+}
