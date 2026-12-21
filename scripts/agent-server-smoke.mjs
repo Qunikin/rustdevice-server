@@ -1,5 +1,6 @@
-// Manual smoke test for rustdevice-agent-server. Start the server first, then:
-//   node scripts/smoke.mjs ws://127.0.0.1:21122 <token>
+// Manual smoke test for the RustDevice 21122 agent hub (`rustdevice-agent-server`).
+// Build/start the hub from the rustdevice-server root first, then:
+//   node scripts/agent-server-smoke.mjs ws://127.0.0.1:21122 <token>
 // Covers registration, device lists, delegated control delivery, started/ended notifications,
 // /api/delegated, and target-disconnect cleanup.
 const base = process.argv[2] ?? 'ws://127.0.0.1:21122';

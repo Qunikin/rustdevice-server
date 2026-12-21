@@ -1,8 +1,10 @@
 # RustDevice Agent Server (port 21122)
 
 `rustdevice-agent-server` is the RustDevice control hub on service port **21122**.
-It complements the existing `hbbs` / `hbbr` rendezvous and relay servers; it is a separate crate so
-it can be built and deployed without changing the existing RustDesk-compatible server processes.
+It complements the existing `hbbs` / `hbbr` rendezvous and relay servers. The hub is built from the
+main `rustdevice-server` package as the `rustdevice-agent-server` binary
+([`src/agent_server/`](../src/agent_server/main.rs)) and shares the root `Cargo.toml`/`Cargo.lock`
+and toolchain, while still running as its own process alongside hbbs/hbbr.
 
 The hub implements the DSH and delegated-control work described in the RustDevice requirements:
 
@@ -19,25 +21,28 @@ The hub implements the DSH and delegated-control work described in the RustDevic
 ## Build and run
 
 ```bash
-cd rustdevice-server/agent-server
-cargo build --release
+cd rustdevice-server
+cargo build --release --bin rustdevice-agent-server
 RUSTDEVICE_AGENT_TOKEN='change-this-secret' ./target/release/rustdevice-agent-server \
   --bind 0.0.0.0 --port 21122
 ```
 
+`cargo build --release` builds the hub together with `hbbs`, `hbbr` and `rustdesk-utils`.
+
 For a local-only test (loopback, token optional):
 
 ```bash
-cargo run -- --bind 127.0.0.1 --port 21122
+cargo run --bin rustdevice-agent-server -- --bind 127.0.0.1 --port 21122
 ```
 
 The server refuses to bind a non-loopback address without `--token` or
 `RUSTDEVICE_AGENT_TOKEN`. Put the port behind TLS/WireGuard or a TLS-terminating reverse proxy
 before exposing it to untrusted networks.
 
-The current server's `hbbs` dependency graph cannot be built in the development environment because
-some of its Git dependencies are unreachable; this crate deliberately uses crates.io dependencies
-and has its own workspace so it can still be built and tested independently.
+The hub was originally a standalone `agent-server/` Cargo project. It is now native source in the
+root package, so the shared `Cargo.lock` covers hbbs/hbbr as well as the hub. Its HTTP/WebSocket
+server uses axum 0.7 (`[[bin]]` target `rustdevice-agent-server`); hbbs/hbbr continue to use the
+existing dependencies, and the hub reports its compatible `0.1.0` version on `/health` and `--help`.
 
 ## API
 
@@ -157,7 +162,8 @@ carried DSH stream traffic. Browser requests showed no errors after the manifest
 ## Manual smoke test
 
 ```bash
-node scripts/smoke.mjs ws://127.0.0.1:21122 <token>
+# run from rustdevice-server/
+node scripts/agent-server-smoke.mjs ws://127.0.0.1:21122 <token>
 ```
 
 The script connects client agents for a target and a coordinator plus a `dsh` agent, verifies the
@@ -175,6 +181,7 @@ the DSH web relay. Remaining work:
   re-reporting active sessions after reconnect;
 - Android/iOS targets can present the session when their app UI/navigator is alive; they report
   `unsupported` when the UI is unavailable (no pure-background window launch);
-- deployment integration alongside `hbbs`/`hbbr` (for example a systemd unit or a child process);
+- deployment integration alongside `hbbs`/`hbbr` (the binary is already part of the main server
+  build; a systemd unit or child-process wiring is not added yet);
 - the DSH bridge is a separate Node project rather than a DSH plugin (it needs the launch token or
   owns the DSH process).

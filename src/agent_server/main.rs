@@ -1,3 +1,9 @@
+// RustDevice 21122 device-agent hub.
+//
+// This module was originally the standalone `agent-server` crate; it now builds as the
+// `rustdevice-agent-server` binary of the main `rustdevice-server` package and shares the root
+// Cargo.lock and toolchain, while keeping its own CLI (`--bind`, `--port`, `--token`).
+
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
@@ -16,13 +22,16 @@ use axum::{
     routing::{any, get, post},
     Router,
 };
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use base64v22::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+// The hub ships as part of the main RustDevice server crate, but keeps its own reported version
+// so `/health`, `--help` and startup output stay compatible with existing 21122 deployments.
+const AGENT_SERVER_VERSION: &str = "0.1.0";
 const DEFAULT_PORT: u16 = 21122;
 const DSH_SESSION_COOKIE: &str = "rustdevice_dsh";
 const DSH_SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
@@ -174,7 +183,7 @@ fn run(config: Config) -> Result<(), String> {
         let app = app(state);
         println!(
             "rustdevice-agent-server {} listening on http://{} (token {})",
-            env!("CARGO_PKG_VERSION"),
+            AGENT_SERVER_VERSION,
             addr,
             if token_enabled {
                 "required"
@@ -216,7 +225,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "ok": true,
         "service": "rustdevice-agent-server",
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": AGENT_SERVER_VERSION,
         "devices": devices,
         "dsh": dsh,
     }))
@@ -1467,6 +1476,6 @@ RustDevice device-agent hub on port {DEFAULT_PORT}.\n\n\
 USAGE:\n  rustdevice-agent-server [--bind <ip>] [--port <port>] [--token <secret>]\n\n\
 OPTIONS:\n  --bind <ip>      Bind address (default 0.0.0.0 or RUSTDEVICE_AGENT_BIND)\n  --port <port>    Listen port (default 21122 or RUSTDEVICE_AGENT_PORT)\n  --token <secret> Shared agent token (required for non-loopback bind; also RUSTDEVICE_AGENT_TOKEN)\n  -h, --help       Show this help\n\n\
 ENDPOINTS:\n  GET  /health\n  GET  /api/devices\n  GET  /api/dsh\n  POST /api/control\n  WS   /ws/agent?device_id=...&role=client|dsh&token=...&name=...\n  GET  /dsh/<device_id>/?token=<hub-token>   (DSH web UI relay; sets a DSH relay cookie)\n  WS   /dsh/<device_id>/api/remote.mux      (DSH WebSocket relay)\n",
-        env!("CARGO_PKG_VERSION")
+        AGENT_SERVER_VERSION
     );
 }

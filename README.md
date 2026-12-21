@@ -27,16 +27,18 @@ Self-host your own RustDesk server, it is free and open source.
 cargo build --release
 ```
 
-Three executables will be generated in target/release.
+Four executables will be generated in target/release.
 
 - hbbs - RustDesk ID/Rendezvous server
 - hbbr - RustDesk relay server
 - rustdesk-utils - RustDesk CLI utilities
+- rustdevice-agent-server - RustDevice 21122 device-agent hub for delegated control and DSH relay
 
-The RustDevice **21122 agent hub** is a separate crate in [`agent-server/`](agent-server); see its
-[README](agent-server/README.md) for the device-registration and delegated-control API. It is a
-companion process for RustDevice clients and does not change the existing hbbs/hbbr rendezvous and
-relay protocol.
+The RustDevice **21122 agent hub** is built from this crate as `rustdevice-agent-server`
+([`src/agent_server/`](src/agent_server/main.rs)); see [docs/agent-server.md](docs/agent-server.md)
+for the device-registration and delegated-control API. It is a companion process for RustDevice
+clients and does not change the existing hbbs/hbbr rendezvous and relay protocol. Build just the
+hub with `cargo build --release --bin rustdevice-agent-server`.
 
 You can find updated binaries on the [Releases](https://github.com/rustdesk/rustdesk-server/releases) page.
 
