@@ -164,6 +164,24 @@ http://<hub>:21122/dsh/<device-id>/?token=<hub-token>
   `register` message above). A controller may try those direct URLs on the LAN/Tailscale and fall
   back to this hub relay; direct traffic never passes through the hub. The direct listener is plain
   HTTP/WebSocket with its own token, so keep it on trusted networks or a VPN/TLS tunnel.
+- **0.4.3 (`07af646`) — DSH agent status and host capabilities**: a `role=dsh` bridge may send an
+  `agent_status` message on its current connection. The hub accepts `agent` (frozen 7 keys:
+  `state`, `mode`, `since`, `version`, `lastError`, `externalDetected`, `dshPort`; unknown keys are
+  dropped, `state`/`mode` are whitelisted, `lastError`/`version` are length-limited and rejected if
+  they contain token/URL-like patterns, and `hostCapabilities` is an object capped at 16 KiB) and
+  stores the validated values per device. Invalid/unknown/stale-connection updates are ignored and
+  logged with a fixed reason only (never payloads). `GET /api/dsh` keeps the role array
+  `capabilities: ["dsh"]` and adds optional `agent` (present once reported) and `host_capabilities`
+  (object or `null`); `GET /api/devices` and `/health` do not expose them. Replacing a DSH connection
+  or disconnecting clears `direct`, `agent` and `host_capabilities`. Old hubs ignore `agent_status`;
+  old bridges omit `agent` and report `host_capabilities: null`. The endpoint is still the only
+  Bearer-protected API for these fields; the hub token remains a shared agent/controller credential.
+- **Security boundary (0.4.3)**: the hub validates shape, size and common secret patterns for
+  `lastError`/`version`/`hostCapabilities`, but `hostCapabilities` is not schema-whitelisted key by
+  key (P2-5, defense in depth; a trusted bridge is still required). The agent host (`agent-host.mjs`
+  in `rustdevice-dsh-bridge`) passes the hub token and DSH launch URL only over stdin, removes
+  token-bearing variables from child environments (P1-1 fixed) and writes 0600 config/state files.
+  See `rustdevice-dsh-bridge/README.md` "Managed agent host" and `design/11-0.4.3-update-record.md`.
 - `POST /api/control` remains a separate API for the delegated RustDesk control signal.
 
 The relay is verified against the real local DSH install using headless Chrome: the page loaded with
@@ -196,13 +214,19 @@ README.
 ## Status
 
 This project implements presence, delegated-control signalling with in-memory session tracking, and
-the DSH web relay. Remaining work:
+the DSH web relay. 0.4.3 adds DSH `agent_status` plus `agent`/`host_capabilities` on `/api/dsh`
+(see "DSH presence and web relay"); the managed `agent-host.mjs` supervisor lives in
+`rustdevice-dsh-bridge` 0.3.0. Remaining work:
 
 - delegated sessions are in memory only: a hub restart drops them and relies on the target agent
   re-reporting active sessions after reconnect;
 - Android/iOS targets can present the session when their app UI/navigator is alive; they report
   `unsupported` when the UI is unavailable (no pure-background window launch);
 - deployment integration alongside `hbbs`/`hbbr` (the binary is already part of the main server
-  build; a systemd unit or child-process wiring is not added yet);
+  build; a systemd unit or child-process wiring is not added yet, and the agent host still has no
+  service unit);
 - the DSH bridge is a separate Node project rather than a DSH plugin (it needs the launch token or
-  owns the DSH process).
+  owns the DSH process; 0.4.3 managed mode passes that token only over stdin);
+- known 0.4.3 P2 follow-ups (agent-host startup/SIGTERM windows, `dsh_missing` retry wording,
+  `host_capabilities` schema whitelist, agent-host package entry) are tracked in
+  `design/11-0.4.3-update-record.md`.
