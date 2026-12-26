@@ -1,3 +1,7 @@
+rustdevice-server (0.5.0~beta) UNRELEASED; urgency=medium
+
+  * 0.5.0-beta (build 63): strict P2P direct mode, Sunshine host enable CLI, Android latency logcat sink, agent L4/L6 and hub hardening
+
 rustdevice-server (0.4.3~beta) UNRELEASED; urgency=medium
 
   * 0.4.3-beta (build 62): DSH auto-attach agent host, host capability probe, latency P0/HUD and quality monitor

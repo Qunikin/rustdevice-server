@@ -7,7 +7,10 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -78,6 +81,9 @@ struct AppState {
     relay: RelayState,
     control_requests: Mutex<HashMap<String, ControlRecord>>,
     delegated_sessions: Mutex<HashMap<String, ControlRecord>>,
+    /// Count of rejected/invalid `agent_status` payloads (agent or host capabilities). Logged as a
+    /// counter only; payload contents are never logged or exposed.
+    rejected_agent_payloads: AtomicU64,
 }
 
 /// A delegated-control request, tracked from the coordinator POST to the target's started session.
@@ -94,7 +100,10 @@ struct ControlRecord {
 #[derive(Default)]
 struct RelayState {
     pending_http: Mutex<HashMap<String, oneshot::Sender<RelayHttpResponse>>>,
-    ws_sessions: Mutex<HashMap<String, (String, mpsc::UnboundedSender<Value>)>>,
+    /// request_id -> (device_id, owning dsh connection_id, client-side sender). The connection id
+    /// lets a replaced DSH connection's stale relay WebSockets be closed without touching sessions
+    /// that already belong to the newer connection or to other devices.
+    ws_sessions: Mutex<HashMap<String, (String, String, mpsc::UnboundedSender<Value>)>>,
     sessions: Mutex<HashMap<String, Instant>>,
 }
 
@@ -110,7 +119,7 @@ struct DeviceEntry {
     direct: Option<DshDirect>,
     /// Non-sensitive supervisor status forwarded by the bridge's `agent_status` message.
     agent: Option<DshAgentStatus>,
-    /// Host capability document (task-29 schema) forwarded verbatim by the bridge.
+    /// Validated host capability document (task-29 schema) forwarded by the bridge.
     host_capabilities: Option<Value>,
 }
 
@@ -124,8 +133,26 @@ struct DshDirect {
 
 const AGENT_STATES: [&str; 5] = ["managed", "starting", "external_detected", "dsh_missing", "error"];
 const AGENT_MODES: [&str; 2] = ["managed", "external"];
-const MAX_AGENT_TEXT: usize = 240;
+const MAX_LAST_ERROR_CHARS: usize = 512;
+const MAX_VERSION_CHARS: usize = 64;
 const MAX_CAPABILITIES_BYTES: usize = 16 * 1024;
+const CAPABILITY_OS: [&str; 4] = ["linux", "windows", "macos", "android"];
+const CAPABILITY_BACKENDS: [&str; 3] = ["windows-idd", "gnome-portal", "none"];
+const SUNSHINE_REASONS: [&str; 5] = [
+    "sunshine_not_installed",
+    "sunshine_not_enabled",
+    "sunshine_not_running",
+    "sunshine_state_unverified",
+    "unsupported_platform",
+];
+const VIRTUAL_DISPLAY_REASONS: [&str; 6] = [
+    "portal_unavailable",
+    "gnome_portal_virtual_source_type_not_advertised",
+    "gnome_portal_virtual_source_type_advertised_not_implemented",
+    "unsupported_desktop",
+    "vdd_driver_missing",
+    "unsupported_platform",
+];
 
 /// Frozen `/api/dsh` `agent` shape: state, mode, since, lastError, version, externalDetected,
 /// dshPort. Deliberately contains no token, URL or path, and unknown input fields are dropped.
@@ -236,6 +263,7 @@ fn run(config: Config) -> Result<(), String> {
             relay: RelayState::default(),
             control_requests: Mutex::new(HashMap::new()),
             delegated_sessions: Mutex::new(HashMap::new()),
+            rejected_agent_payloads: AtomicU64::new(0),
         });
         let app = app(state);
         println!(
@@ -487,6 +515,23 @@ async fn handle_agent(
                 tx: tx.clone(),
             },
         );
+    }
+
+    if role == "dsh" {
+        // A new DSH connection replaces any older one: close controller relay WebSockets that
+        // belonged to a previous connection (sessions already owned by this new connection and
+        // sessions of other devices are kept).
+        let closed = close_relay_ws_sessions(
+            &state,
+            &device_id,
+            Some(&connection_id),
+            "DSH bridge reconnected",
+        );
+        if closed > 0 {
+            println!(
+                "[relay] {device_id} closed {closed} stale relay websocket(s) from a replaced DSH connection"
+            );
+        }
     }
 
     let ack = json!({
@@ -864,9 +909,63 @@ fn parse_dsh_direct(value: &Value) -> Result<DshDirect, &'static str> {
     })
 }
 
+fn sanitize_agent_word(word: &str) -> String {
+    let lower = word.to_ascii_lowercase();
+    let len = word.chars().count();
+    let sensitive = lower.contains("://")
+        || lower.contains("token=")
+        || lower.contains("token:")
+        || lower.contains("dsh-auth-")
+        || lower.contains("bearer")
+        || lower.starts_with("cookie")
+        || lower.starts_with("password")
+        || lower.starts_with("secret")
+        || word.starts_with('/')
+        || word.starts_with('\\')
+        || word.starts_with("~/")
+        || word.starts_with("./")
+        || word.starts_with("../")
+        || word.contains('\\')
+        || word.matches('/').count() >= 2
+        || word.contains('@')
+        || len >= 32
+        || (len >= 12 && word.contains('='))
+        || (len >= 20
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '.' | '/' | '='))
+            && word.chars().any(|c| c.is_ascii_digit())
+            && word.chars().any(|c| c.is_ascii_alphabetic()));
+    if sensitive {
+        "[redacted]".to_owned()
+    } else {
+        word.to_owned()
+    }
+}
+
+/// Defense-in-depth cleaning for `agent.lastError`: strips control characters, collapses
+/// whitespace, replaces URL / path / token-like words with `[redacted]`, then bounds the result to
+/// `MAX_LAST_ERROR_CHARS` characters. The raw text is never logged or exposed.
+fn sanitize_last_error(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let words: Vec<String> = cleaned.split_whitespace().map(sanitize_agent_word).collect();
+    let joined = words.join(" ");
+    let truncated: String = joined.chars().take(MAX_LAST_ERROR_CHARS).collect();
+    let text = truncated.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_owned())
+    }
+}
+
 /// Validates the non-sensitive supervisor status forwarded by the bridge's `agent_status`
 /// message. Only the frozen shape is kept; unknown fields (including any token/URL a buggy or
-/// malicious client might attach) are dropped, and error texts that look sensitive are rejected.
+/// malicious client might attach) are dropped. `lastError` is sanitized (bounded, no control
+/// characters, no URL/path/token words); `version` must be a short printable identifier.
 fn parse_dsh_agent(value: &Value) -> Result<DshAgentStatus, &'static str> {
     let Some(state) = value.get("state").and_then(Value::as_str) else {
         return Err("state must be a string");
@@ -885,31 +984,20 @@ fn parse_dsh_agent(value: &Value) -> Result<DshAgentStatus, &'static str> {
     };
     let last_error = match value.get("lastError") {
         None | Some(Value::Null) => None,
-        Some(Value::String(text)) => {
-            let text = text.trim();
-            if text.chars().count() > MAX_AGENT_TEXT {
-                return Err("lastError is too long");
-            }
-            if looks_sensitive(text) {
-                return Err("lastError must not contain URLs or token material");
-            }
-            if text.is_empty() {
-                None
-            } else {
-                Some(text.to_owned())
-            }
-        }
+        Some(Value::String(text)) => sanitize_last_error(text),
         Some(_) => return Err("lastError must be a string or null"),
     };
     let Some(version) = value.get("version").and_then(Value::as_str) else {
         return Err("version must be a string");
     };
     let version = version.trim();
-    if version.is_empty() || version.chars().count() > 64 {
-        return Err("version must be 1..64 characters");
-    }
-    if looks_sensitive(version) {
-        return Err("version must not contain URLs or token material");
+    if version.is_empty()
+        || version.chars().count() > MAX_VERSION_CHARS
+        || !version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+    {
+        return Err("version must be 1..64 characters of [A-Za-z0-9._+-]");
     }
     let Some(external_detected) = value.get("externalDetected").and_then(Value::as_bool) else {
         return Err("externalDetected must be a boolean");
@@ -932,31 +1020,146 @@ fn parse_dsh_agent(value: &Value) -> Result<DshAgentStatus, &'static str> {
     })
 }
 
-fn looks_sensitive(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("token=")
-        || lower.contains("token:")
-        || lower.contains("bearer ")
-        || lower.contains("://")
+fn exact_keys(object: &serde_json::Map<String, Value>, expected: &[&str]) -> bool {
+    object.len() == expected.len() && expected.iter().all(|key| object.contains_key(*key))
 }
 
-/// Host capabilities are passed through verbatim (task-29 schema) but must be a bounded JSON
-/// object; nothing from them is logged.
-fn parse_host_capabilities(value: &Value) -> Result<Value, &'static str> {
-    if !value.is_object() {
-        return Err("host capabilities must be a JSON object");
+fn bounded_identifier(value: &Value, max_chars: usize) -> bool {
+    match value.as_str() {
+        Some(text) => {
+            !text.is_empty()
+                && text.chars().count() <= max_chars
+                && text
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        }
+        None => false,
     }
+}
+
+fn iso8601_utc(value: &Value) -> bool {
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    let len = text.chars().count();
+    (20..=32).contains(&len)
+        && text.ends_with('Z')
+        && text
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '-' | ':' | 'T' | '.' | 'Z'))
+}
+
+fn bool_field(object: &serde_json::Map<String, Value>, key: &str) -> bool {
+    matches!(object.get(key), Some(Value::Bool(_)))
+}
+
+fn reason_field(object: &serde_json::Map<String, Value>, key: &str, allowed: &[&str]) -> bool {
+    match object.get(key) {
+        Some(Value::Null) => true,
+        Some(Value::String(text)) => allowed.contains(&text.as_str()),
+        _ => false,
+    }
+}
+
+/// Strict host capability validation (task-29 schema, schema 1): only known keys, fixed types,
+/// documented enum values and bounded identifiers are accepted. Unknown keys or wrong types,
+/// enums or ranges reject the whole document (the previous valid document is kept); the payload is
+/// never logged. This keeps `/api/dsh` `host_capabilities` shaped exactly as the client expects.
+fn parse_host_capabilities(value: &Value) -> Result<Value, &'static str> {
+    let Some(object) = value.as_object() else {
+        return Err("host capabilities must be a JSON object");
+    };
     if value.to_string().len() > MAX_CAPABILITIES_BYTES {
         return Err("host capabilities payload is too large");
     }
+    if !exact_keys(
+        object,
+        &["host", "schema", "sunshine", "updated_at", "virtual_display"],
+    ) {
+        return Err(
+            "host capabilities must have exactly host, schema, sunshine, updated_at and virtual_display",
+        );
+    }
+    if object.get("schema").and_then(Value::as_u64) != Some(1) {
+        return Err("host capabilities schema must be 1");
+    }
+    if !matches!(object.get("updated_at"), Some(v) if iso8601_utc(v)) {
+        return Err("host capabilities updated_at must be an ISO8601 UTC timestamp");
+    }
+    let Some(Value::Object(host)) = object.get("host") else {
+        return Err("host capabilities host must be an object");
+    };
+    if !exact_keys(host, &["arch", "os"]) {
+        return Err("host capabilities host must have exactly os and arch");
+    }
+    if !matches!(host.get("os").and_then(Value::as_str), Some(os) if CAPABILITY_OS.contains(&os)) {
+        return Err("host capabilities host.os is not a known platform");
+    }
+    if !matches!(host.get("arch"), Some(v) if bounded_identifier(v, 32)) {
+        return Err("host capabilities host.arch must be a short identifier");
+    }
+    let Some(Value::Object(sunshine)) = object.get("sunshine") else {
+        return Err("host capabilities sunshine must be an object");
+    };
+    if !exact_keys(
+        sunshine,
+        &["enabled", "installed", "reason", "running", "version"],
+    ) {
+        return Err(
+            "host capabilities sunshine must have exactly installed, enabled, running, version and reason",
+        );
+    }
+    if !bool_field(sunshine, "installed")
+        || !bool_field(sunshine, "enabled")
+        || !bool_field(sunshine, "running")
+    {
+        return Err("host capabilities sunshine installed/enabled/running must be booleans");
+    }
+    if !matches!(sunshine.get("version"), Some(Value::Null))
+        && !matches!(sunshine.get("version"), Some(v) if bounded_identifier(v, 32))
+    {
+        return Err("host capabilities sunshine.version must be null or a short version string");
+    }
+    if !reason_field(sunshine, "reason", &SUNSHINE_REASONS) {
+        return Err("host capabilities sunshine.reason is not a known reason code");
+    }
+    let Some(Value::Object(virtual_display)) = object.get("virtual_display") else {
+        return Err("host capabilities virtual_display must be an object");
+    };
+    if !exact_keys(
+        virtual_display,
+        &["available", "backend", "installed", "reason"],
+    ) {
+        return Err(
+            "host capabilities virtual_display must have exactly backend, available, installed and reason",
+        );
+    }
+    if !matches!(virtual_display.get("backend").and_then(Value::as_str), Some(backend) if CAPABILITY_BACKENDS.contains(&backend))
+    {
+        return Err("host capabilities virtual_display.backend is not a known backend");
+    }
+    if !bool_field(virtual_display, "available") || !bool_field(virtual_display, "installed") {
+        return Err("host capabilities virtual_display available/installed must be booleans");
+    }
+    if !reason_field(virtual_display, "reason", &VIRTUAL_DISPLAY_REASONS) {
+        return Err("host capabilities virtual_display.reason is not a known reason code");
+    }
     Ok(value.clone())
+}
+
+/// Records a rejected `agent_status` payload without logging its contents.
+fn reject_agent_payload(state: &AppState, device_id: &str, role: &str, kind: &str, reason: &str) {
+    let count = state.rejected_agent_payloads.fetch_add(1, Ordering::Relaxed) + 1;
+    println!(
+        "[agent] {device_id}/{role} ignoring invalid {kind}: {reason} (rejected_total={count})"
+    );
 }
 
 /// Handles an optional `agent_status` message from a DSH bridge. Both fields are optional and
 /// independent: `agent` (object or null) updates the frozen supervisor shape, `hostCapabilities`
 /// (object or null) updates the host capability document exposed as `host_capabilities` on
 /// `/api/dsh`. Only the current `role=dsh` connection may update them; invalid values are ignored
-/// without logging their contents.
+/// without logging their contents (only a sanitized reason and rejection counter).
 fn handle_agent_status(
     state: &AppState,
     device_id: &str,
@@ -976,7 +1179,7 @@ fn handle_agent_status(
         Some(raw) => match parse_dsh_agent(raw) {
             Ok(status) => Some(Some(status)),
             Err(reason) => {
-                println!("[agent] {device_id}/{role} ignoring invalid agent status: {reason}");
+                reject_agent_payload(state, device_id, role, "agent status", reason);
                 None
             }
         },
@@ -987,15 +1190,19 @@ fn handle_agent_status(
         Some(raw) => match parse_host_capabilities(raw) {
             Ok(document) => Some(Some(document)),
             Err(reason) => {
-                println!("[agent] {device_id}/{role} ignoring invalid host capabilities: {reason}");
+                reject_agent_payload(state, device_id, role, "host capabilities", reason);
                 None
             }
         },
     };
     if agent_update.is_none() && host_capabilities_update.is_none() {
         if value.get("agent").is_none() && value.get("hostCapabilities").is_none() {
-            println!(
-                "[agent] {device_id}/{role} agent_status without agent or hostCapabilities field"
+            reject_agent_payload(
+                state,
+                device_id,
+                role,
+                "agent_status",
+                "missing agent and hostCapabilities fields",
             );
         }
         return;
@@ -1112,7 +1319,7 @@ fn deliver_ws_message(state: &AppState, value: &Value) {
         .ws_sessions
         .lock()
         .ok()
-        .and_then(|sessions| sessions.get(request_id).map(|(_, tx)| tx.clone()));
+        .and_then(|sessions| sessions.get(request_id).map(|(_, _, tx)| tx.clone()));
     if let Some(sender) = sender {
         let _ = sender.send(value.clone());
     }
@@ -1140,6 +1347,43 @@ fn send_to_role(state: &AppState, device_id: &str, role: &str, payload: String) 
         return false;
     }
     true
+}
+
+/// Closes relay WebSocket sessions owned by `device_id`. When `keep_connection_id` is set, only
+/// sessions belonging to other (older) DSH connections are closed, so a newly registered
+/// connection's sessions are never touched; `None` closes every session of the device (used when
+/// its dsh role is removed). Sessions of other devices are never touched. Returns the count closed.
+fn close_relay_ws_sessions(
+    state: &AppState,
+    device_id: &str,
+    keep_connection_id: Option<&str>,
+    reason: &str,
+) -> usize {
+    let Ok(mut sessions) = state.relay.ws_sessions.lock() else {
+        return 0;
+    };
+    let stale: Vec<String> = sessions
+        .iter()
+        .filter(|(_, (owner, connection, _))| {
+            owner == device_id
+                && match keep_connection_id {
+                    Some(keep) => connection != keep,
+                    None => true,
+                }
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in &stale {
+        if let Some((_, _, tx)) = sessions.remove(id) {
+            let _ = tx.send(json!({
+                "type": "ws_close",
+                "requestId": id,
+                "code": 1011,
+                "reason": reason,
+            }));
+        }
+    }
+    stale.len()
 }
 
 fn unregister(state: &AppState, device_id: &str, role: &str, connection_id: &str) {
@@ -1183,22 +1427,11 @@ fn unregister(state: &AppState, device_id: &str, role: &str, connection_id: &str
     drop(registry);
 
     if role == "dsh" {
-        if let Ok(mut sessions) = state.relay.ws_sessions.lock() {
-            let stale: Vec<String> = sessions
-                .iter()
-                .filter(|(_, (owner, _))| owner == device_id)
-                .map(|(id, _)| id.clone())
-                .collect();
-            for id in stale {
-                if let Some((_, tx)) = sessions.remove(&id) {
-                    let _ = tx.send(json!({
-                        "type": "ws_close",
-                        "requestId": id,
-                        "code": 1011,
-                        "reason": "DSH bridge disconnected",
-                    }));
-                }
-            }
+        let closed = close_relay_ws_sessions(state, device_id, None, "DSH bridge disconnected");
+        if closed > 0 {
+            println!(
+                "[relay] {device_id} closed {closed} relay websocket session(s) on DSH disconnect"
+            );
         }
     }
     if role == "client" {
@@ -1401,6 +1634,11 @@ async fn proxy_dsh(
             StatusCode::SERVICE_UNAVAILABLE,
             "DSH bridge is not connected for this device",
         );
+    }
+    // Defense-in-depth for the P3 upstream-path invariant: a `//host`-style or backslash path must
+    // never reach the bridge's upstream fetch. Old clients still get a plain 404.
+    if subpath.starts_with("//") || subpath.contains('\\') {
+        return dsh_error(StatusCode::NOT_FOUND, "Not found");
     }
 
     if let Some(cookie) = set_cookie.as_deref() {
@@ -1626,11 +1864,20 @@ async fn handle_dsh_ws(
 ) {
     let request_id = Uuid::new_v4().to_string();
     let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    // Bind the relay session to the DSH connection that is current right now; if that connection is
+    // replaced mid-session, the stale session is closed (by connection id) instead of leaking.
+    let Some((connection_id, bridge_tx)) = role_sender(&state, &device_id, "dsh") else {
+        let _ = socket.close().await;
+        return;
+    };
     {
         let Ok(mut sessions) = state.relay.ws_sessions.lock() else {
             return;
         };
-        sessions.insert(request_id.clone(), (device_id.clone(), tx.clone()));
+        sessions.insert(
+            request_id.clone(),
+            (device_id.clone(), connection_id, tx.clone()),
+        );
     }
 
     let mut forward_headers: Vec<(String, String)> = Vec::new();
@@ -1650,7 +1897,7 @@ async fn handle_dsh_ws(
         "headers": forward_headers,
     })
     .to_string();
-    if !send_to_role(&state, &device_id, "dsh", open_message) {
+    if bridge_tx.send(open_message).is_err() {
         cleanup_ws_session(&state, &request_id);
         let _ = socket.close().await;
         return;
@@ -1677,30 +1924,25 @@ async fn handle_dsh_ws(
         }
     }
 
-    let bridge_tx = role_sender(&state, &device_id, "dsh").map(|(_, tx)| tx);
     loop {
         tokio::select! {
             incoming = stream.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        if let Some(tx) = &bridge_tx {
-                            let _ = tx.send(json!({
-                                "type": "ws_frame",
-                                "requestId": request_id,
-                                "data": text,
-                                "binary": false,
-                            }).to_string());
-                        }
+                        let _ = bridge_tx.send(json!({
+                            "type": "ws_frame",
+                            "requestId": request_id,
+                            "data": text,
+                            "binary": false,
+                        }).to_string());
                     }
                     Some(Ok(Message::Binary(bytes))) => {
-                        if let Some(tx) = &bridge_tx {
-                            let _ = tx.send(json!({
-                                "type": "ws_frame",
-                                "requestId": request_id,
-                                "data": BASE64.encode(&bytes),
-                                "binary": true,
-                            }).to_string());
-                        }
+                        let _ = bridge_tx.send(json!({
+                            "type": "ws_frame",
+                            "requestId": request_id,
+                            "data": BASE64.encode(&bytes),
+                            "binary": true,
+                        }).to_string());
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         if sink.send(Message::Pong(payload)).await.is_err() {
@@ -1749,17 +1991,15 @@ async fn handle_dsh_ws(
     }
 
     cleanup_ws_session(&state, &request_id);
-    if let Some(tx) = bridge_tx {
-        let _ = tx.send(
-            json!({
-                "type": "ws_close",
-                "requestId": request_id,
-                "code": 1000,
-                "reason": "",
-            })
-            .to_string(),
-        );
-    }
+    let _ = bridge_tx.send(
+        json!({
+            "type": "ws_close",
+            "requestId": request_id,
+            "code": 1000,
+            "reason": "",
+        })
+        .to_string(),
+    );
 }
 
 fn cleanup_ws_session(state: &AppState, request_id: &str) {
@@ -1913,7 +2153,7 @@ mod tests {
             "mode": "managed",
             "since": 1_700_000_000u64,
             "lastError": null,
-            "version": "0.4.3-agent",
+            "version": "0.5.0-agent",
             "externalDetected": true,
             "dshPort": 45678,
         })
@@ -1969,13 +2209,13 @@ mod tests {
             ("unknown state", json!({"state":"running","mode":"managed","since":1,"lastError":null,"version":"v","externalDetected":false,"dshPort":null})),
             ("unknown mode", json!({"state":"managed","mode":"attach","since":1,"lastError":null,"version":"v","externalDetected":false,"dshPort":null})),
             ("string since", json!({"state":"managed","mode":"managed","since":"1","lastError":null,"version":"v","externalDetected":false,"dshPort":null})),
-            ("missing version", json!({"state":"managed","mode":"managed","since":1,"lastError":null,"externalDetected":false,"dshPort":null})),
+            ("mising version", json!({"state":"managed","mode":"managed","since":1,"lastError":null,"externalDetected":false,"dshPort":null})),
             ("numeric externalDetected", json!({"state":"managed","mode":"managed","since":1,"lastError":null,"version":"v","externalDetected":1,"dshPort":null})),
             ("port zero", json!({"state":"managed","mode":"managed","since":1,"lastError":null,"version":"v","externalDetected":false,"dshPort":0})),
             ("port too big", json!({"state":"managed","mode":"managed","since":1,"lastError":null,"version":"v","externalDetected":false,"dshPort":70000})),
             ("lastError object", json!({"state":"managed","mode":"managed","since":1,"lastError":{"x":1},"version":"v","externalDetected":false,"dshPort":null})),
-            ("overlong lastError", json!({"state":"managed","mode":"managed","since":1,"lastError":"x".repeat(MAX_AGENT_TEXT + 1),"version":"v","externalDetected":false,"dshPort":null})),
             ("overlong version", json!({"state":"managed","mode":"managed","since":1,"lastError":null,"version":"v".repeat(65),"externalDetected":false,"dshPort":null})),
+            ("version with URL", json!({"state":"managed","mode":"managed","since":1,"lastError":null,"version":"0.4.3+http://x","externalDetected":false,"dshPort":null})),
         ];
         for (label, value) in cases {
             assert!(parse_dsh_agent(&value).is_err(), "{label} should be rejected");
@@ -1983,11 +2223,55 @@ mod tests {
     }
 
     #[test]
-    fn rejects_sensitive_error_text_and_drops_unknown_fields() {
-        for text in ["failed token=abc123", "POST http://127.0.0.1/x", "Authorization: Bearer xyz", "token:abc"] {
+    fn sanitizes_last_error_bounds_length_and_keeps_normal_messages() {
+        let mut value = agent_json();
+        value["lastError"] = json!(
+            "failed token=abc123 at http://10.0.0.5:3080/?token=xyz path /home/user/secret cookie=dsh-auth-abc=def\u{7} tail"
+        );
+        let parsed = parse_dsh_agent(&value).expect("sensitive lastError is sanitized, not stored raw");
+        let text = parsed.last_error.as_deref().unwrap_or("");
+        assert!(text.contains("[redacted]"), "sanitized text: {text}");
+        for leaked in ["token=abc123", "abc123", "http://", "10.0.0.5", "/home/user", "dsh-auth-abc", "cookie=", "xyz"] {
+            assert!(!text.contains(leaked), "{leaked} leaked into lastError: {text}");
+        }
+        assert!(!text.chars().any(|c| c.is_control()), "controls remain: {text:?}");
+        assert!(!text.contains('\n'));
+
+        let mut long = agent_json();
+        long["lastError"] = json!("x".repeat(2000));
+        let parsed = parse_dsh_agent(&long).expect("long lastError truncated");
+        let bounded = parsed.last_error.as_deref().unwrap_or("");
+        assert!(!bounded.is_empty());
+        assert!(bounded.chars().count() <= MAX_LAST_ERROR_CHARS);
+
+        for normal in [
+            "managed DSH exited (code 1); restarting in 1000ms",
+            "managed DSH exited (code null, signal SIGKILL); restarting in 2000ms",
+            "DSH failed 3 consecutive times; giving up after 3 consecutive DSH failures",
+        ] {
+            let mut value = agent_json();
+            value["lastError"] = json!(normal);
+            let parsed = parse_dsh_agent(&value).expect("normal lastError");
+            assert_eq!(parsed.last_error.as_deref(), Some(normal));
+        }
+    }
+
+    #[test]
+    fn drops_unknown_fields_and_sanitizes_sensitive_agent_text() {
+        for text in [
+            "failed token=abc123",
+            "POST http://127.0.0.1/x?token=zzz",
+            "Authorization: Bearer xyz",
+            "token:abc",
+            "path /home/alice/.dsh/secret",
+        ] {
             let mut value = agent_json();
             value["lastError"] = json!(text);
-            assert!(parse_dsh_agent(&value).is_err(), "sensitive text {text}");
+            let parsed = parse_dsh_agent(&value).expect("accepted and sanitized");
+            let stored = parsed.last_error.as_deref().unwrap_or("");
+            for leaked in ["abc123", "http://", "127.0.0.1", "zzz", "Bearer xyz", "token:abc", "/home/alice", ".dsh"] {
+                assert!(!stored.contains(leaked), "{leaked} leaked from {text}: {stored}");
+            }
         }
         let mut with_secrets = agent_json();
         with_secrets["hubToken"] = json!("hub-secret-value");
@@ -2002,22 +2286,209 @@ mod tests {
         assert!(!text.contains("dshUrl"));
     }
 
-    #[test]
-    fn capabilities_accept_object_and_reject_non_objects_or_oversize() {
-        let document = json!({
+    fn valid_capabilities() -> Value {
+        json!({
             "schema": 1,
             "updated_at": "2026-12-27T00:00:00Z",
             "host": {"os": "linux", "arch": "x86_64"},
             "sunshine": {"installed": false, "enabled": false, "running": false, "version": null, "reason": "sunshine_not_installed"},
-            "virtual_display": {"backend": "none", "available": false, "installed": false, "reason": "linux_virtual_display_not_implemented"}
-        });
+            "virtual_display": {"backend": "gnome-portal", "available": false, "installed": false, "reason": "gnome_portal_virtual_source_type_advertised_not_implemented"}
+        })
+    }
+
+    #[test]
+    fn capabilities_accept_valid_documents_and_reject_non_objects_or_oversize() {
+        let document = valid_capabilities();
         let parsed = parse_host_capabilities(&document).expect("valid capabilities");
         assert_eq!(parsed, document);
+        // Other documented enum values also pass.
+        let mut alternate = valid_capabilities();
+        alternate["sunshine"] = json!({"installed": true, "enabled": false, "running": false, "version": "0.23.1", "reason": "sunshine_not_enabled"});
+        alternate["virtual_display"] = json!({"backend": "none", "available": false, "installed": false, "reason": "portal_unavailable"});
+        assert!(parse_host_capabilities(&alternate).is_ok());
+        let mut windows = valid_capabilities();
+        windows["host"] = json!({"os": "windows", "arch": "x86_64"});
+        windows["sunshine"] = json!({"installed": false, "enabled": false, "running": false, "version": null, "reason": "sunshine_not_installed"});
+        windows["virtual_display"] = json!({"backend": "windows-idd", "available": false, "installed": false, "reason": "vdd_driver_missing"});
+        assert!(parse_host_capabilities(&windows).is_ok());
         assert!(parse_host_capabilities(&json!(null)).is_err());
         assert!(parse_host_capabilities(&json!(["dsh"])).is_err());
         assert!(parse_host_capabilities(&json!("dsh")).is_err());
         let big = json!({"blob": "x".repeat(MAX_CAPABILITIES_BYTES + 16)});
         assert!(parse_host_capabilities(&big).is_err());
+    }
+
+    #[test]
+    fn capabilities_reject_unknown_keys_bad_types_enums_and_ranges() {
+        let mut cases: Vec<(&str, Value)> = Vec::new();
+        let mut extra_top = valid_capabilities();
+        extra_top["extra"] = json!(true);
+        cases.push(("extra top-level key", extra_top));
+        let mut missing_top = valid_capabilities();
+        missing_top.as_object_mut().expect("object").remove("updated_at");
+        cases.push(("missing top-level key", missing_top));
+        let mut bad_schema = valid_capabilities();
+        bad_schema["schema"] = json!(2);
+        cases.push(("schema != 1", bad_schema));
+        let mut bad_time = valid_capabilities();
+        bad_time["updated_at"] = json!("yesterday");
+        cases.push(("bad updated_at", bad_time));
+        let mut bad_os = valid_capabilities();
+        bad_os["host"]["os"] = json!("plan9");
+        cases.push(("unknown os", bad_os));
+        let mut bad_arch = valid_capabilities();
+        bad_arch["host"]["arch"] = json!("x86_64/../../secret");
+        cases.push(("bad arch", bad_arch));
+        let mut extra_host = valid_capabilities();
+        extra_host["host"]["extra"] = json!("x");
+        cases.push(("extra host key", extra_host));
+        let mut bad_bool = valid_capabilities();
+        bad_bool["sunshine"]["installed"] = json!(1);
+        cases.push(("numeric installed", bad_bool));
+        let mut bad_version = valid_capabilities();
+        bad_version["sunshine"]["version"] = json!("v".repeat(33));
+        cases.push(("overlong version", bad_version));
+        let mut bad_reason = valid_capabilities();
+        bad_reason["sunshine"]["reason"] = json!("token=abc");
+        cases.push(("unknown sunshine reason", bad_reason));
+        let mut extra_sun = valid_capabilities();
+        extra_sun["sunshine"]["extra"] = json!(true);
+        cases.push(("extra sunshine key", extra_sun));
+        let mut bad_backend = valid_capabilities();
+        bad_backend["virtual_display"]["backend"] = json!("x11");
+        cases.push(("unknown backend", bad_backend));
+        let mut bad_vd_bool = valid_capabilities();
+        bad_vd_bool["virtual_display"]["available"] = json!("false");
+        cases.push(("string available", bad_vd_bool));
+        let mut bad_vd_reason = valid_capabilities();
+        bad_vd_reason["virtual_display"]["reason"] = json!("linux_virtual_display_not_implemented");
+        cases.push(("legacy/unknown virtual reason", bad_vd_reason));
+        let mut extra_vd = valid_capabilities();
+        extra_vd["virtual_display"]["extra"] = json!(1);
+        cases.push(("extra virtual_display key", extra_vd));
+        for (label, value) in cases {
+            assert!(parse_host_capabilities(&value).is_err(), "{label} should be rejected");
+        }
+    }
+
+    fn test_state() -> AppState {
+        AppState {
+            token: None,
+            registry: Mutex::new(Registry::default()),
+            relay: RelayState::default(),
+            control_requests: Mutex::new(HashMap::new()),
+            delegated_sessions: Mutex::new(HashMap::new()),
+            rejected_agent_payloads: AtomicU64::new(0),
+        }
+    }
+
+    fn add_relay_session(
+        state: &AppState,
+        request_id: &str,
+        device_id: &str,
+        connection_id: &str,
+    ) -> mpsc::UnboundedReceiver<Value> {
+        let (tx, rx) = mpsc::unbounded_channel::<Value>();
+        state
+            .relay
+            .ws_sessions
+            .lock()
+            .expect("ws_sessions lock")
+            .insert(
+                request_id.to_owned(),
+                (device_id.to_owned(), connection_id.to_owned(), tx),
+            );
+        rx
+    }
+
+    #[test]
+    fn relay_ws_cleanup_closes_only_stale_connection_and_other_devices() {
+        let state = test_state();
+        let mut old1 = add_relay_session(&state, "req-old-1", "dev-a", "conn-old");
+        let mut old2 = add_relay_session(&state, "req-old-2", "dev-a", "conn-old");
+        let mut current = add_relay_session(&state, "req-cur", "dev-a", "conn-new");
+        let mut other = add_relay_session(&state, "req-other", "dev-b", "conn-b");
+        let closed = close_relay_ws_sessions(&state, "dev-a", Some("conn-new"), "DSH bridge replaced");
+        assert_eq!(closed, 2, "only the two old-connection sessions close");
+        for rx in [&mut old1, &mut old2] {
+            let message = rx.try_recv().expect("stale session receives ws_close");
+            assert_eq!(message["type"], json!("ws_close"));
+            assert!(message["requestId"].is_string());
+        }
+        assert!(current.try_recv().is_err(), "new connection's session must not be closed");
+        assert!(other.try_recv().is_err(), "other device's session must not be closed");
+        {
+            let sessions = state.relay.ws_sessions.lock().expect("ws_sessions lock");
+            assert!(sessions.contains_key("req-cur"));
+            assert!(sessions.contains_key("req-other"));
+            assert!(!sessions.contains_key("req-old-1"));
+            assert!(!sessions.contains_key("req-old-2"));
+        }
+        // Disconnect-style cleanup (keep None) closes the current connection too, never other devices.
+        let closed = close_relay_ws_sessions(&state, "dev-a", None, "DSH bridge disconnected");
+        assert_eq!(closed, 1);
+        assert!(current.try_recv().is_ok());
+        assert!(other.try_recv().is_err());
+        {
+            let sessions = state.relay.ws_sessions.lock().expect("ws_sessions lock");
+            assert!(!sessions.contains_key("req-cur"));
+            assert!(sessions.contains_key("req-other"));
+        }
+    }
+
+    #[test]
+    fn unregister_dsh_clears_device_and_owned_sessions_without_touching_others() {
+        let state = test_state();
+        let (tx_a, _rx_a) = mpsc::unbounded_channel::<String>();
+        let (tx_b, _rx_b) = mpsc::unbounded_channel::<String>();
+        {
+            let mut registry = state.registry.lock().expect("registry lock");
+            registry.devices.insert(
+                "dev-a".to_owned(),
+                DeviceEntry {
+                    name: "A".to_owned(),
+                    roles: HashMap::from([(
+                        "dsh".to_owned(),
+                        RoleConnection { connection_id: "conn-a".to_owned(), tx: tx_a },
+                    )]),
+                    direct: None,
+                    agent: Some(parse_dsh_agent(&agent_json()).expect("agent")),
+                    host_capabilities: Some(valid_capabilities()),
+                },
+            );
+            registry.devices.insert(
+                "dev-b".to_owned(),
+                DeviceEntry {
+                    name: "B".to_owned(),
+                    roles: HashMap::from([(
+                        "dsh".to_owned(),
+                        RoleConnection { connection_id: "conn-b".to_owned(), tx: tx_b },
+                    )]),
+                    direct: None,
+                    agent: None,
+                    host_capabilities: None,
+                },
+            );
+        }
+        let mut session_a = add_relay_session(&state, "req-a", "dev-a", "conn-a");
+        let mut session_b = add_relay_session(&state, "req-b", "dev-b", "conn-b");
+        // A stale unregister for a different connection id is ignored entirely.
+        unregister(&state, "dev-a", "dsh", "conn-old");
+        assert!(session_a.try_recv().is_err());
+        assert!(state.registry.lock().expect("registry lock").devices.contains_key("dev-a"));
+        assert_eq!(state.rejected_agent_payloads.load(Ordering::Relaxed), 0);
+        // The owning disconnect removes the device and its relay session, leaving dev-b alone.
+        unregister(&state, "dev-a", "dsh", "conn-a");
+        let message = session_a.try_recv().expect("dev-a session closed");
+        assert_eq!(message["type"], json!("ws_close"));
+        assert!(session_b.try_recv().is_err());
+        let registry = state.registry.lock().expect("registry lock");
+        assert!(!registry.devices.contains_key("dev-a"));
+        assert!(registry.devices.contains_key("dev-b"));
+        drop(registry);
+        let sessions = state.relay.ws_sessions.lock().expect("ws_sessions lock");
+        assert!(!sessions.contains_key("req-a"));
+        assert!(sessions.contains_key("req-b"));
     }
 
     #[test]
