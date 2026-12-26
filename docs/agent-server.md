@@ -176,12 +176,24 @@ http://<hub>:21122/dsh/<device-id>/?token=<hub-token>
   or disconnecting clears `direct`, `agent` and `host_capabilities`. Old hubs ignore `agent_status`;
   old bridges omit `agent` and report `host_capabilities: null`. The endpoint is still the only
   Bearer-protected API for these fields; the hub token remains a shared agent/controller credential.
-- **Security boundary (0.4.3)**: the hub validates shape, size and common secret patterns for
-  `lastError`/`version`/`hostCapabilities`, but `hostCapabilities` is not schema-whitelisted key by
-  key (P2-5, defense in depth; a trusted bridge is still required). The agent host (`agent-host.mjs`
+- **0.5.0 (`b4cd3fa`) — strict capabilities and relay-session hygiene**: `host_capabilities` is now
+  validated against the full schema-1 shape (exact keys, `schema=1`, ISO-8601 `Z` timestamps,
+  `os`/`backend`/`arch`/`version` enums/ranges, booleans, 16 KiB cap); an unknown key, wrong type, or
+  invalid reason rejects the whole payload (old value kept), while `null` clears it. `lastError` is
+  sanitized (control characters stripped, word-level secret/path redaction, length-capped) and
+  `version` is whitelisted (`0.5.0-agent`; legacy values rejected); rejected payloads are counted
+  with fixed reasons only. Replacing a DSH connection now closes relay WebSocket sessions bound to
+  the old bridge connection (`ws_sessions` cleanup; P2-1 open-vs-replace race remains documented).
+  `/dsh` proxy/direct/hub reject leading-`/` paths containing `//`, `@`, or `\` with 404. Hub unit
+  tests 11/11. `AGENT_SERVER_VERSION`/`--help` remain `0.1.0`; protocol `1.5.5`, capabilities schema 1.
+- **Security boundary (0.5.0)**: the hub validates shape, size, schema and common secret patterns
+  for `lastError`/`version`/`hostCapabilities` (0.5.0 closes the 0.4.3 P2-5 schema-whitelist gap),
+  but redaction remains heuristic (short bare tokens may not be caught; `/api/dsh` is Bearer
+  protected, defense in depth; a trusted bridge is still required). The agent host (`agent-host.mjs`
   in `rustdevice-dsh-bridge`) passes the hub token and DSH launch URL only over stdin, removes
   token-bearing variables from child environments (P1-1 fixed) and writes 0600 config/state files.
-  See `rustdevice-dsh-bridge/README.md` "Managed agent host" and `design/11-0.4.3-update-record.md`.
+  See `rustdevice-dsh-bridge/README.md` "Managed agent host", `design/11-0.4.3-update-record.md`
+  and `design/12-0.5.0-update-record.md`.
 - `POST /api/control` remains a separate API for the delegated RustDesk control signal.
 
 The relay is verified against the real local DSH install using headless Chrome: the page loaded with
@@ -197,6 +209,11 @@ carried DSH stream traffic. Browser requests showed no errors after the manifest
 - Browser UI actions that rely on DSH's OAuth callback/origin (external account login) may need
   additional allowed authorities on the DSH host; the default local/chat UI works through the relay.
 - The hub token is shared by agents and the browser relay entry. Rotate it like a server credential.
+- 0.5.0 known residual: a narrow `ws_sessions` open-vs-replace race can still leave a stale relay
+  WebSocket if a controller session is inserted after the new DSH connection's cleanup (P2-1);
+  `lastError`/capability redaction is word/list-based rather than semantic; legacy manual bridge
+  `--token`/`--dsh-url` argv remains visible in process lists; the agent host's `executableAvailable`
+  is POSIX-only (Windows/macOS unverified); `host_capabilities` probing is real on Linux only.
 
 ## Manual smoke test
 
@@ -214,9 +231,10 @@ README.
 ## Status
 
 This project implements presence, delegated-control signalling with in-memory session tracking, and
-the DSH web relay. 0.4.3 adds DSH `agent_status` plus `agent`/`host_capabilities` on `/api/dsh`
-(see "DSH presence and web relay"); the managed `agent-host.mjs` supervisor lives in
-`rustdevice-dsh-bridge` 0.3.0. Remaining work:
+the DSH web relay. 0.4.3 added DSH `agent_status` plus `agent`/`host_capabilities` on `/api/dsh`;
+0.5.0 (`b4cd3fa`) adds strict schema-1 validation/sanitization, `version` whitelist (`0.5.0-agent`),
+relay-WebSocket cleanup on DSH connection replacement, and `/@` path rejection; the managed
+`agent-host.mjs` supervisor lives in `rustdevice-dsh-bridge` 0.4.0 (`0.5.0-agent`). Remaining work:
 
 - delegated sessions are in memory only: a hub restart drops them and relies on the target agent
   re-reporting active sessions after reconnect;
@@ -227,6 +245,6 @@ the DSH web relay. 0.4.3 adds DSH `agent_status` plus `agent`/`host_capabilities
   service unit);
 - the DSH bridge is a separate Node project rather than a DSH plugin (it needs the launch token or
   owns the DSH process; 0.4.3 managed mode passes that token only over stdin);
-- known 0.4.3 P2 follow-ups (agent-host startup/SIGTERM windows, `dsh_missing` retry wording,
-  `host_capabilities` schema whitelist, agent-host package entry) are tracked in
-  `design/11-0.4.3-update-record.md`.
+- known 0.5.0 residual items (P2-1 `ws_sessions` open-vs-replace race, heuristic redaction, legacy
+  manual argv tokens, POSIX-only `executableAvailable`, Linux-only real capabilities) are tracked in
+  `design/12-0.5.0-update-record.md`.
