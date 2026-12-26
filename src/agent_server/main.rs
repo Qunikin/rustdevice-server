@@ -106,6 +106,16 @@ struct Registry {
 struct DeviceEntry {
     name: String,
     roles: HashMap<String, RoleConnection>,
+    /// Direct listener advertised by the device's role=dsh bridge via a `register` message.
+    direct: Option<DshDirect>,
+}
+
+/// A bridge's optional direct HTTP/WebSocket listener, advertised over the hub connection.
+#[derive(Clone)]
+struct DshDirect {
+    hosts: Vec<String>,
+    port: u16,
+    token: String,
 }
 
 struct RoleConnection {
@@ -126,6 +136,24 @@ struct DeviceSummary {
     name: String,
     roles: Vec<String>,
     capabilities: Vec<String>,
+}
+
+/// `/api/dsh` device entry; unlike `/api/devices` it also exposes an optional direct listener.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DshDeviceSummary {
+    device_id: String,
+    name: String,
+    roles: Vec<String>,
+    capabilities: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direct: Option<DshDirectSummary>,
+}
+
+#[derive(Clone, Serialize)]
+struct DshDirectSummary {
+    urls: Vec<String>,
+    token: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -243,10 +271,7 @@ async fn list_dsh(headers: HeaderMap, State(state): State<Arc<AppState>>) -> Api
     if !is_authorized(&state, bearer_token(&headers)) {
         return Err(unauthorized());
     }
-    let devices: Vec<DeviceSummary> = device_summaries(&state)
-        .into_iter()
-        .filter(|device| device.roles.iter().any(|role| role == "dsh"))
-        .collect();
+    let devices = dsh_device_summaries(&state);
     Ok(Json(json!({ "devices": devices })))
 }
 
@@ -411,9 +436,15 @@ async fn handle_agent(
             .or_insert_with(|| DeviceEntry {
                 name: name.clone(),
                 roles: HashMap::new(),
+                direct: None,
             });
         if !name.is_empty() {
             entry.name = name;
+        }
+        if role == "dsh" && entry.roles.contains_key("dsh") {
+            // A newer DSH bridge replaces the previous connection; never keep advertising the old
+            // connection's direct listener while waiting for the new one to register.
+            entry.direct = None;
         }
         entry.roles.insert(
             role.clone(),
@@ -453,7 +484,7 @@ async fn handle_agent(
             }
             incoming = stream.next() => {
                 match incoming {
-                    Some(Ok(Message::Text(text))) => dispatch_agent_message(&state, &device_id, &role, &text),
+                    Some(Ok(Message::Text(text))) => dispatch_agent_message(&state, &device_id, &role, &connection_id, &text),
                     Some(Ok(Message::Ping(payload))) => {
                         if sink.send(Message::Pong(payload)).await.is_err() {
                             break;
@@ -663,13 +694,20 @@ fn cleanup_delegated_on_disconnect(state: &AppState, device_id: &str) {
     }
 }
 
-fn dispatch_agent_message(state: &AppState, device_id: &str, role: &str, text: &str) {
+fn dispatch_agent_message(
+    state: &AppState,
+    device_id: &str,
+    role: &str,
+    connection_id: &str,
+    text: &str,
+) {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         println!("[agent] {device_id}/{role} sent non-JSON text");
         return;
     };
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
     match kind {
+        "register" => handle_register(state, device_id, role, connection_id, &value),
         "control_result" => handle_control_result(state, device_id, role, &value),
         "http_response" | "http_error" => {
             deliver_http_response(state, device_id, role, &value, kind)
@@ -679,6 +717,116 @@ fn dispatch_agent_message(state: &AppState, device_id: &str, role: &str, text: &
         }
         other => println!("[agent] {device_id}/{role} message type {other}"),
     }
+}
+
+/// Handles a bridge's direct-listener advertisement. Only `role=dsh` connections owned by the
+/// current registry entry may update it; an explicitly null `direct` clears a previous advertisement
+/// (bridge started with direct disabled). Invalid advertisements are ignored and never logged with
+/// the token or raw payload.
+fn handle_register(
+    state: &AppState,
+    device_id: &str,
+    role: &str,
+    connection_id: &str,
+    value: &Value,
+) {
+    if role != "dsh" {
+        println!("[agent] {device_id}/{role} register ignored: only dsh may advertise direct access");
+        return;
+    }
+    let direct = match value.get("direct") {
+        Some(Value::Null) => None,
+        Some(raw) => match parse_dsh_direct(raw) {
+            Ok(direct) => Some(direct),
+            Err(reason) => {
+                println!(
+                    "[agent] {device_id}/{role} ignoring invalid direct registration: {reason}"
+                );
+                return;
+            }
+        },
+        None => {
+            println!("[agent] {device_id}/{role} ignoring registration without direct field");
+            return;
+        }
+    };
+    let Ok(mut registry) = state.registry.lock() else {
+        return;
+    };
+    let Some(entry) = registry.devices.get_mut(device_id) else {
+        return;
+    };
+    let current = entry
+        .roles
+        .get("dsh")
+        .map(|connection| connection.connection_id == connection_id)
+        .unwrap_or(false);
+    if !current {
+        println!("[agent] {device_id}/{role} ignoring register from stale connection");
+        return;
+    }
+    let registered = match direct {
+        Some(direct) => {
+            let summary = (direct.hosts.len(), direct.port);
+            entry.direct = Some(direct);
+            Some(summary)
+        }
+        None => {
+            entry.direct = None;
+            None
+        }
+    };
+    drop(registry);
+    match registered {
+        Some((hosts, port)) => println!(
+            "[agent] {device_id} direct listener registered hosts={hosts} port={port}"
+        ),
+        None => println!("[agent] {device_id} direct listener disabled"),
+    }
+}
+
+fn parse_dsh_direct(value: &Value) -> Result<DshDirect, &'static str> {
+    let Some(raw_hosts) = value.get("hosts").and_then(Value::as_array) else {
+        return Err("hosts must be an array");
+    };
+    if raw_hosts.is_empty() || raw_hosts.len() > 8 {
+        return Err("hosts must contain 1..8 entries");
+    }
+    let mut hosts = Vec::with_capacity(raw_hosts.len());
+    for raw_host in raw_hosts {
+        let Some(host) = raw_host.as_str() else {
+            return Err("hosts entries must be strings");
+        };
+        if host.is_empty() || host.chars().count() > 255 {
+            return Err("hosts entries must be 1..255 characters");
+        }
+        if host
+            .chars()
+            .any(|c| c.is_whitespace() || c == '/' || c == '\\')
+        {
+            return Err("hosts entries must not contain whitespace, '/' or '\\'");
+        }
+        hosts.push(host.to_owned());
+    }
+    let Some(port) = value
+        .get("port")
+        .and_then(Value::as_u64)
+        .filter(|port| (1..=65535).contains(port))
+    else {
+        return Err("port must be an integer in 1..65535");
+    };
+    let Some(token) = value.get("token").and_then(Value::as_str) else {
+        return Err("token must be a string");
+    };
+    let token_len = token.chars().count();
+    if !(16..=256).contains(&token_len) {
+        return Err("token must be 16..256 characters");
+    }
+    Ok(DshDirect {
+        hosts,
+        port: port as u16,
+        token: token.to_owned(),
+    })
 }
 
 fn deliver_http_response(state: &AppState, device_id: &str, role: &str, value: &Value, kind: &str) {
@@ -799,6 +947,11 @@ fn unregister(state: &AppState, device_id: &str, role: &str, connection_id: &str
             .unwrap_or(false);
         if matches {
             entry.roles.remove(role);
+            if role == "dsh" {
+                // The bridge's direct listener dies with its hub connection; never advertise a
+                // listener from a disconnected bridge.
+                entry.direct = None;
+            }
         }
         matches
     };
@@ -841,6 +994,26 @@ fn unregister(state: &AppState, device_id: &str, role: &str, connection_id: &str
     }
 }
 
+fn sorted_role_names(entry: &DeviceEntry) -> Vec<String> {
+    let mut roles: Vec<String> = entry.roles.keys().cloned().collect();
+    roles.sort();
+    roles
+}
+
+fn capabilities_for_roles(roles: &[String]) -> Vec<String> {
+    let mut capabilities: Vec<String> = roles
+        .iter()
+        .map(|role| match role.as_str() {
+            "client" => "control".to_owned(),
+            "dsh" => "dsh".to_owned(),
+            other => other.to_owned(),
+        })
+        .collect();
+    capabilities.sort();
+    capabilities.dedup();
+    capabilities
+}
+
 fn device_summaries(state: &AppState) -> Vec<DeviceSummary> {
     let Ok(registry) = state.registry.lock() else {
         return Vec::new();
@@ -849,18 +1022,8 @@ fn device_summaries(state: &AppState) -> Vec<DeviceSummary> {
         .devices
         .iter()
         .map(|(device_id, entry)| {
-            let mut roles: Vec<String> = entry.roles.keys().cloned().collect();
-            roles.sort();
-            let mut capabilities: Vec<String> = roles
-                .iter()
-                .map(|role| match role.as_str() {
-                    "client" => "control".to_owned(),
-                    "dsh" => "dsh".to_owned(),
-                    other => other.to_owned(),
-                })
-                .collect();
-            capabilities.sort();
-            capabilities.dedup();
+            let roles = sorted_role_names(entry);
+            let capabilities = capabilities_for_roles(&roles);
             DeviceSummary {
                 device_id: device_id.clone(),
                 name: entry.name.clone(),
@@ -871,6 +1034,52 @@ fn device_summaries(state: &AppState) -> Vec<DeviceSummary> {
         .collect();
     devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));
     devices
+}
+
+/// Like `device_summaries`, restricted to DSH bridges and augmented with their optional direct
+/// listener. This is the only API that exposes the direct token (behind normal Bearer auth).
+fn dsh_device_summaries(state: &AppState) -> Vec<DshDeviceSummary> {
+    let Ok(registry) = state.registry.lock() else {
+        return Vec::new();
+    };
+    let mut devices: Vec<DshDeviceSummary> = registry
+        .devices
+        .iter()
+        .filter(|(_, entry)| entry.roles.contains_key("dsh"))
+        .map(|(device_id, entry)| {
+            let roles = sorted_role_names(entry);
+            let capabilities = capabilities_for_roles(&roles);
+            DshDeviceSummary {
+                device_id: device_id.clone(),
+                name: entry.name.clone(),
+                roles,
+                capabilities,
+                direct: entry.direct.as_ref().map(dsh_direct_summary),
+            }
+        })
+        .collect();
+    devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    devices
+}
+
+fn dsh_direct_summary(direct: &DshDirect) -> DshDirectSummary {
+    DshDirectSummary {
+        urls: direct
+            .hosts
+            .iter()
+            .map(|host| {
+                // Raw IPv6 hosts are bracketed in URLs; accept an already-bracketed host too.
+                let shown =
+                    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+                        format!("[{host}]")
+                    } else {
+                        host.clone()
+                    };
+                format!("http://{shown}:{}", direct.port)
+            })
+            .collect(),
+        token: direct.token.clone(),
+    }
 }
 
 // ---------------------------------------------------------------------------

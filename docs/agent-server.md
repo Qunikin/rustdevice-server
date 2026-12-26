@@ -50,9 +50,9 @@ All `/api/*` calls use `Authorization: Bearer <token>` when a token is configure
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /health` | Public liveness response |
-| `GET /api/devices` | Registered devices, roles and capabilities |
-| `GET /api/dsh` | Devices that have registered a DSH bridge |
+| `GET /health` | Public liveness response (never exposes direct listeners or tokens) |
+| `GET /api/devices` | Registered devices, roles and capabilities (never includes `direct` or tokens) |
+| `GET /api/dsh` | Devices that have registered a DSH bridge; each entry may include `direct: {urls, token}` |
 | `GET /api/delegated` | Active delegated-control sessions tracked by the hub; optional `?fromDevice=<id>` filter for coordinator reconnect restoration |
 | `POST /api/control` | Signal a target device to control a peer |
 | `WS /ws/agent` | Device agent registration and control-request delivery |
@@ -74,6 +74,22 @@ After the upgrade the hub sends `hello_ack`:
 
 A device may keep one connection per role. A newer connection for the same device and role
 replaces the older one.
+
+A `role=dsh` agent may advertise an optional direct listener (`rustdevice-dsh-bridge` does this on
+every hub WebSocket open/reconnect):
+
+```json
+{"type":"register","direct":{"hosts":["192.168.1.20","100.64.1.5"],"port":21123,"token":"<16..256 chars>"}}
+```
+
+- Only `role=dsh` messages are accepted; the hosts list must have 1–8 non-empty entries of at most
+  255 characters without whitespace, `/` or `\`; `port` must be 1–65535; `token` 16–256 characters.
+  Invalid registrations are ignored and logged without the token.
+- `"direct":null` clears the advertisement (bridge started with `--direct-listen off` or could not
+  bind). It is also cleared when the `dsh` connection disconnects or is replaced.
+- `GET /api/dsh` (Bearer auth) adds `direct: {"urls":["http://host:port",...],"token":"..."}` to the
+  device entry, bracketing raw IPv6 hosts. This is the only place the direct token is exposed;
+  `/api/devices` and `/health` remain unchanged.
 
 ### Delegated control
 
@@ -144,6 +160,10 @@ http://<hub>:21122/dsh/<device-id>/?token=<hub-token>
   fetch the manifest without credentials and DSH serves this metadata publicly.
 - The browser address bar shows the clean `/dsh/<id>/` URL; the hub token only appears in the initial
   request that performs the cookie exchange.
+- The hub advertises DSH bridges' optional direct listeners in `GET /api/dsh` (see the agent socket
+  `register` message above). A controller may try those direct URLs on the LAN/Tailscale and fall
+  back to this hub relay; direct traffic never passes through the hub. The direct listener is plain
+  HTTP/WebSocket with its own token, so keep it on trusted networks or a VPN/TLS tunnel.
 - `POST /api/control` remains a separate API for the delegated RustDesk control signal.
 
 The relay is verified against the real local DSH install using headless Chrome: the page loaded with
@@ -152,8 +172,9 @@ carried DSH stream traffic. Browser requests showed no errors after the manifest
 
 ### Limitations
 
-- Only the `/api/remote.mux` WebSocket is relayed. Other DSH WebSocket endpoints (for example a
-  future terminal stream) would need explicit routes.
+- Only the `/api/remote.mux` WebSocket is relayed through the hub. Other DSH WebSocket endpoints (for
+  example a future terminal stream) would need explicit routes; a direct-listener client can reach
+  them without the hub.
 - HTTP bodies are base64 JSON over the agent WebSocket; uploads are buffered and not optimized.
 - Browser UI actions that rely on DSH's OAuth callback/origin (external account login) may need
   additional allowed authorities on the DSH host; the default local/chat UI works through the relay.
