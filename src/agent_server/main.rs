@@ -108,6 +108,10 @@ struct DeviceEntry {
     roles: HashMap<String, RoleConnection>,
     /// Direct listener advertised by the device's role=dsh bridge via a `register` message.
     direct: Option<DshDirect>,
+    /// Non-sensitive supervisor status forwarded by the bridge's `agent_status` message.
+    agent: Option<DshAgentStatus>,
+    /// Host capability document (task-29 schema) forwarded verbatim by the bridge.
+    host_capabilities: Option<Value>,
 }
 
 /// A bridge's optional direct HTTP/WebSocket listener, advertised over the hub connection.
@@ -116,6 +120,25 @@ struct DshDirect {
     hosts: Vec<String>,
     port: u16,
     token: String,
+}
+
+const AGENT_STATES: [&str; 5] = ["managed", "starting", "external_detected", "dsh_missing", "error"];
+const AGENT_MODES: [&str; 2] = ["managed", "external"];
+const MAX_AGENT_TEXT: usize = 240;
+const MAX_CAPABILITIES_BYTES: usize = 16 * 1024;
+
+/// Frozen `/api/dsh` `agent` shape: state, mode, since, lastError, version, externalDetected,
+/// dshPort. Deliberately contains no token, URL or path, and unknown input fields are dropped.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DshAgentStatus {
+    state: String,
+    mode: String,
+    since: u64,
+    last_error: Option<String>,
+    version: String,
+    external_detected: bool,
+    dsh_port: Option<u16>,
 }
 
 struct RoleConnection {
@@ -138,7 +161,9 @@ struct DeviceSummary {
     capabilities: Vec<String>,
 }
 
-/// `/api/dsh` device entry; unlike `/api/devices` it also exposes an optional direct listener.
+/// `/api/dsh` device entry; unlike `/api/devices` it also exposes the optional direct listener,
+/// the supervisor `agent` status and the host `host_capabilities` document (task-29 schema or
+/// null). `capabilities` remains the existing role-capability list (e.g. `["dsh"]`).
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DshDeviceSummary {
@@ -146,8 +171,12 @@ struct DshDeviceSummary {
     name: String,
     roles: Vec<String>,
     capabilities: Vec<String>,
+    #[serde(rename = "host_capabilities")]
+    host_capabilities: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     direct: Option<DshDirectSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<DshAgentStatus>,
 }
 
 #[derive(Clone, Serialize)]
@@ -437,14 +466,19 @@ async fn handle_agent(
                 name: name.clone(),
                 roles: HashMap::new(),
                 direct: None,
+                agent: None,
+                host_capabilities: None,
             });
         if !name.is_empty() {
             entry.name = name;
         }
         if role == "dsh" && entry.roles.contains_key("dsh") {
             // A newer DSH bridge replaces the previous connection; never keep advertising the old
-            // connection's direct listener while waiting for the new one to register.
+            // connection's direct listener, agent status or host capabilities until the new
+            // connection reports them.
             entry.direct = None;
+            entry.agent = None;
+            entry.host_capabilities = None;
         }
         entry.roles.insert(
             role.clone(),
@@ -708,6 +742,7 @@ fn dispatch_agent_message(
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
     match kind {
         "register" => handle_register(state, device_id, role, connection_id, &value),
+        "agent_status" => handle_agent_status(state, device_id, role, connection_id, &value),
         "control_result" => handle_control_result(state, device_id, role, &value),
         "http_response" | "http_error" => {
             deliver_http_response(state, device_id, role, &value, kind)
@@ -829,6 +864,181 @@ fn parse_dsh_direct(value: &Value) -> Result<DshDirect, &'static str> {
     })
 }
 
+/// Validates the non-sensitive supervisor status forwarded by the bridge's `agent_status`
+/// message. Only the frozen shape is kept; unknown fields (including any token/URL a buggy or
+/// malicious client might attach) are dropped, and error texts that look sensitive are rejected.
+fn parse_dsh_agent(value: &Value) -> Result<DshAgentStatus, &'static str> {
+    let Some(state) = value.get("state").and_then(Value::as_str) else {
+        return Err("state must be a string");
+    };
+    if !AGENT_STATES.contains(&state) {
+        return Err("state must be managed, starting, external_detected, dsh_missing or error");
+    }
+    let Some(mode) = value.get("mode").and_then(Value::as_str) else {
+        return Err("mode must be a string");
+    };
+    if !AGENT_MODES.contains(&mode) {
+        return Err("mode must be managed or external");
+    }
+    let Some(since) = value.get("since").and_then(Value::as_u64) else {
+        return Err("since must be an integer epoch timestamp");
+    };
+    let last_error = match value.get("lastError") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            if text.chars().count() > MAX_AGENT_TEXT {
+                return Err("lastError is too long");
+            }
+            if looks_sensitive(text) {
+                return Err("lastError must not contain URLs or token material");
+            }
+            if text.is_empty() {
+                None
+            } else {
+                Some(text.to_owned())
+            }
+        }
+        Some(_) => return Err("lastError must be a string or null"),
+    };
+    let Some(version) = value.get("version").and_then(Value::as_str) else {
+        return Err("version must be a string");
+    };
+    let version = version.trim();
+    if version.is_empty() || version.chars().count() > 64 {
+        return Err("version must be 1..64 characters");
+    }
+    if looks_sensitive(version) {
+        return Err("version must not contain URLs or token material");
+    }
+    let Some(external_detected) = value.get("externalDetected").and_then(Value::as_bool) else {
+        return Err("externalDetected must be a boolean");
+    };
+    let dsh_port = match value.get("dshPort") {
+        None | Some(Value::Null) => None,
+        Some(raw) => match raw.as_u64().filter(|port| (1..=65535).contains(port)) {
+            Some(port) => Some(port as u16),
+            None => return Err("dshPort must be null or an integer in 1..65535"),
+        },
+    };
+    Ok(DshAgentStatus {
+        state: state.to_owned(),
+        mode: mode.to_owned(),
+        since,
+        last_error,
+        version: version.to_owned(),
+        external_detected,
+        dsh_port,
+    })
+}
+
+fn looks_sensitive(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("token=")
+        || lower.contains("token:")
+        || lower.contains("bearer ")
+        || lower.contains("://")
+}
+
+/// Host capabilities are passed through verbatim (task-29 schema) but must be a bounded JSON
+/// object; nothing from them is logged.
+fn parse_host_capabilities(value: &Value) -> Result<Value, &'static str> {
+    if !value.is_object() {
+        return Err("host capabilities must be a JSON object");
+    }
+    if value.to_string().len() > MAX_CAPABILITIES_BYTES {
+        return Err("host capabilities payload is too large");
+    }
+    Ok(value.clone())
+}
+
+/// Handles an optional `agent_status` message from a DSH bridge. Both fields are optional and
+/// independent: `agent` (object or null) updates the frozen supervisor shape, `hostCapabilities`
+/// (object or null) updates the host capability document exposed as `host_capabilities` on
+/// `/api/dsh`. Only the current `role=dsh` connection may update them; invalid values are ignored
+/// without logging their contents.
+fn handle_agent_status(
+    state: &AppState,
+    device_id: &str,
+    role: &str,
+    connection_id: &str,
+    value: &Value,
+) {
+    if role != "dsh" {
+        println!(
+            "[agent] {device_id}/{role} agent_status ignored: only dsh may report agent status"
+        );
+        return;
+    }
+    let agent_update = match value.get("agent") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(raw) => match parse_dsh_agent(raw) {
+            Ok(status) => Some(Some(status)),
+            Err(reason) => {
+                println!("[agent] {device_id}/{role} ignoring invalid agent status: {reason}");
+                None
+            }
+        },
+    };
+    let host_capabilities_update = match value.get("hostCapabilities") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(raw) => match parse_host_capabilities(raw) {
+            Ok(document) => Some(Some(document)),
+            Err(reason) => {
+                println!("[agent] {device_id}/{role} ignoring invalid host capabilities: {reason}");
+                None
+            }
+        },
+    };
+    if agent_update.is_none() && host_capabilities_update.is_none() {
+        if value.get("agent").is_none() && value.get("hostCapabilities").is_none() {
+            println!(
+                "[agent] {device_id}/{role} agent_status without agent or hostCapabilities field"
+            );
+        }
+        return;
+    }
+
+    let Ok(mut registry) = state.registry.lock() else {
+        return;
+    };
+    let Some(entry) = registry.devices.get_mut(device_id) else {
+        return;
+    };
+    let current = entry
+        .roles
+        .get("dsh")
+        .map(|connection| connection.connection_id == connection_id)
+        .unwrap_or(false);
+    if !current {
+        println!("[agent] {device_id}/{role} ignoring agent_status from stale connection");
+        return;
+    }
+    let mut agent_log = None;
+    if let Some(update) = agent_update {
+        agent_log = Some(match &update {
+            Some(status) => format!("state={} mode={}", status.state, status.mode),
+            None => "cleared".to_owned(),
+        });
+        entry.agent = update;
+    }
+    let mut host_capabilities_log = None;
+    if let Some(update) = host_capabilities_update {
+        host_capabilities_log =
+            Some(if update.is_some() { "updated" } else { "cleared" }.to_owned());
+        entry.host_capabilities = update;
+    }
+    drop(registry);
+    if let Some(summary) = agent_log {
+        println!("[agent] {device_id} agent status {summary}");
+    }
+    if let Some(summary) = host_capabilities_log {
+        println!("[agent] {device_id} host capabilities {summary}");
+    }
+}
+
 fn deliver_http_response(state: &AppState, device_id: &str, role: &str, value: &Value, kind: &str) {
     let Some(request_id) = value.get("requestId").and_then(Value::as_str) else {
         println!("[relay] {device_id}/{role} {kind} without requestId");
@@ -948,9 +1158,11 @@ fn unregister(state: &AppState, device_id: &str, role: &str, connection_id: &str
         if matches {
             entry.roles.remove(role);
             if role == "dsh" {
-                // The bridge's direct listener dies with its hub connection; never advertise a
-                // listener from a disconnected bridge.
+                // The bridge's direct listener, supervisor status and host capabilities die with
+                // its hub connection; never advertise data from a disconnected bridge.
                 entry.direct = None;
+                entry.agent = None;
+                entry.host_capabilities = None;
             }
         }
         matches
@@ -1054,7 +1266,9 @@ fn dsh_device_summaries(state: &AppState) -> Vec<DshDeviceSummary> {
                 name: entry.name.clone(),
                 roles,
                 capabilities,
+                host_capabilities: entry.host_capabilities.clone(),
                 direct: entry.direct.as_ref().map(dsh_direct_summary),
+                agent: entry.agent.clone(),
             }
         })
         .collect();
@@ -1687,4 +1901,165 @@ OPTIONS:\n  --bind <ip>      Bind address (default 0.0.0.0 or RUSTDEVICE_AGENT_B
 ENDPOINTS:\n  GET  /health\n  GET  /api/devices\n  GET  /api/dsh\n  POST /api/control\n  WS   /ws/agent?device_id=...&role=client|dsh&token=...&name=...\n  GET  /dsh/<device_id>/?token=<hub-token>   (DSH web UI relay; sets a DSH relay cookie)\n  WS   /dsh/<device_id>/api/remote.mux      (DSH WebSocket relay)\n",
         AGENT_SERVER_VERSION
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agent_json() -> Value {
+        json!({
+            "state": "managed",
+            "mode": "managed",
+            "since": 1_700_000_000u64,
+            "lastError": null,
+            "version": "0.4.3-agent",
+            "externalDetected": true,
+            "dshPort": 45678,
+        })
+    }
+
+    #[test]
+    fn parses_agent_status_and_serializes_frozen_shape() {
+        let parsed = parse_dsh_agent(&agent_json()).expect("valid agent status");
+        let value = serde_json::to_value(&parsed).expect("serialize");
+        let object = value.as_object().expect("object");
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "dshPort",
+                "externalDetected",
+                "lastError",
+                "mode",
+                "since",
+                "state",
+                "version"
+            ]
+        );
+        assert_eq!(object["state"], json!("managed"));
+        assert_eq!(object["mode"], json!("managed"));
+        assert_eq!(object["since"], json!(1_700_000_000u64));
+        assert_eq!(object["dshPort"], json!(45678));
+        assert_eq!(object["externalDetected"], json!(true));
+        assert!(object["lastError"].is_null());
+    }
+
+    #[test]
+    fn agent_status_accepts_every_documented_state_and_mode() {
+        for state in ["managed", "starting", "external_detected", "dsh_missing", "error"] {
+            let mut value = agent_json();
+            value["state"] = json!(state);
+            value["dshPort"] = Value::Null;
+            value["lastError"] = json!("DSH exited code=1");
+            value["externalDetected"] = json!(false);
+            assert!(parse_dsh_agent(&value).is_ok(), "state {state}");
+        }
+        for mode in ["managed", "external"] {
+            let mut value = agent_json();
+            value["mode"] = json!(mode);
+            assert!(parse_dsh_agent(&value).is_ok(), "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_agent_status_shapes() {
+        let cases: Vec<(&str, Value)> = vec![
+            ("unknown state", json!({"state":"running","mode":"managed","since":1,"lastError":null,"version":"v","externalDetected":false,"dshPort":null})),
+            ("unknown mode", json!({"state":"managed","mode":"attach","since":1,"lastError":null,"version":"v","externalDetected":false,"dshPort":null})),
+            ("string since", json!({"state":"managed","mode":"managed","since":"1","lastError":null,"version":"v","externalDetected":false,"dshPort":null})),
+            ("missing version", json!({"state":"managed","mode":"managed","since":1,"lastError":null,"externalDetected":false,"dshPort":null})),
+            ("numeric externalDetected", json!({"state":"managed","mode":"managed","since":1,"lastError":null,"version":"v","externalDetected":1,"dshPort":null})),
+            ("port zero", json!({"state":"managed","mode":"managed","since":1,"lastError":null,"version":"v","externalDetected":false,"dshPort":0})),
+            ("port too big", json!({"state":"managed","mode":"managed","since":1,"lastError":null,"version":"v","externalDetected":false,"dshPort":70000})),
+            ("lastError object", json!({"state":"managed","mode":"managed","since":1,"lastError":{"x":1},"version":"v","externalDetected":false,"dshPort":null})),
+            ("overlong lastError", json!({"state":"managed","mode":"managed","since":1,"lastError":"x".repeat(MAX_AGENT_TEXT + 1),"version":"v","externalDetected":false,"dshPort":null})),
+            ("overlong version", json!({"state":"managed","mode":"managed","since":1,"lastError":null,"version":"v".repeat(65),"externalDetected":false,"dshPort":null})),
+        ];
+        for (label, value) in cases {
+            assert!(parse_dsh_agent(&value).is_err(), "{label} should be rejected");
+        }
+    }
+
+    #[test]
+    fn rejects_sensitive_error_text_and_drops_unknown_fields() {
+        for text in ["failed token=abc123", "POST http://127.0.0.1/x", "Authorization: Bearer xyz", "token:abc"] {
+            let mut value = agent_json();
+            value["lastError"] = json!(text);
+            assert!(parse_dsh_agent(&value).is_err(), "sensitive text {text}");
+        }
+        let mut with_secrets = agent_json();
+        with_secrets["hubToken"] = json!("hub-secret-value");
+        with_secrets["dshUrl"] = json!("http://127.0.0.1:3080/?token=dshtok");
+        with_secrets["token"] = json!("direct-token-value");
+        let parsed = parse_dsh_agent(&with_secrets).expect("unknown fields ignored");
+        let text = serde_json::to_string(&parsed).expect("serialize");
+        assert!(!text.contains("hub-secret-value"));
+        assert!(!text.contains("dshtok"));
+        assert!(!text.contains("direct-token-value"));
+        assert!(!text.contains("hubToken"));
+        assert!(!text.contains("dshUrl"));
+    }
+
+    #[test]
+    fn capabilities_accept_object_and_reject_non_objects_or_oversize() {
+        let document = json!({
+            "schema": 1,
+            "updated_at": "2026-12-27T00:00:00Z",
+            "host": {"os": "linux", "arch": "x86_64"},
+            "sunshine": {"installed": false, "enabled": false, "running": false, "version": null, "reason": "sunshine_not_installed"},
+            "virtual_display": {"backend": "none", "available": false, "installed": false, "reason": "linux_virtual_display_not_implemented"}
+        });
+        let parsed = parse_host_capabilities(&document).expect("valid capabilities");
+        assert_eq!(parsed, document);
+        assert!(parse_host_capabilities(&json!(null)).is_err());
+        assert!(parse_host_capabilities(&json!(["dsh"])).is_err());
+        assert!(parse_host_capabilities(&json!("dsh")).is_err());
+        let big = json!({"blob": "x".repeat(MAX_CAPABILITIES_BYTES + 16)});
+        assert!(parse_host_capabilities(&big).is_err());
+    }
+
+    #[test]
+    fn dsh_device_summary_keeps_role_capabilities_and_adds_host_capabilities() {
+        let summary = DshDeviceSummary {
+            device_id: "dev-1".to_owned(),
+            name: "Host".to_owned(),
+            roles: vec!["dsh".to_owned()],
+            capabilities: vec!["dsh".to_owned()],
+            host_capabilities: Some(json!({"schema": 1, "sunshine": {"installed": false}})),
+            direct: None,
+            agent: Some(parse_dsh_agent(&agent_json()).expect("valid agent status")),
+        };
+        let value = serde_json::to_value(&summary).expect("serialize");
+        let object = value.as_object().expect("object");
+        // Existing role list stays intact (old clients / e2e depend on `["dsh"]`).
+        assert_eq!(object["capabilities"], json!(["dsh"]));
+        assert_eq!(object["host_capabilities"]["schema"], json!(1));
+        assert_eq!(object["agent"]["state"], json!("managed"));
+        assert_eq!(object["agent"]["dshPort"], json!(45678));
+        assert!(object.get("direct").is_none());
+        assert!(object.get("hubToken").is_none());
+        let text = value.to_string();
+        assert!(!text.contains("token"));
+    }
+
+    #[test]
+    fn unreported_agent_is_omitted_and_host_capabilities_is_null() {
+        let summary = DshDeviceSummary {
+            device_id: "dev-2".to_owned(),
+            name: "Host".to_owned(),
+            roles: vec!["dsh".to_owned()],
+            capabilities: vec!["dsh".to_owned()],
+            host_capabilities: None,
+            direct: None,
+            agent: None,
+        };
+        let value = serde_json::to_value(&summary).expect("serialize");
+        let object = value.as_object().expect("object");
+        assert!(object.contains_key("host_capabilities"));
+        assert!(object["host_capabilities"].is_null());
+        assert!(!object.contains_key("agent"));
+        assert!(!object.contains_key("direct"));
+    }
 }

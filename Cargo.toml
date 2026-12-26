@@ -1,6 +1,6 @@
 [package]
 name = "hbbs"
-version = "0.4.2-beta"
+version = "0.4.3-beta"
 authors = ["rustdesk <info@rustdesk.com>"]
 edition = "2021"
 build = "build.rs"

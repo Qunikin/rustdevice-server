@@ -1,3 +1,7 @@
+rustdevice-server (0.4.3~beta) UNRELEASED; urgency=medium
+
+  * 0.4.3-beta (build 62): DSH auto-attach agent host, host capability probe, latency P0/HUD and quality monitor
+
 rustdevice-server (0.4.2~beta) UNRELEASED; urgency=medium
 
   * Version bump for 0.4.2-beta (build 61): client fixes and DSH direct hardening
