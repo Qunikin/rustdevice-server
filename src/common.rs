@@ -426,6 +426,11 @@ pub async fn listen_signal() -> Result<()> {
 
 
 pub fn check_software_update() {
+    // Upstream RustDesk Server checks would advertise 1.1.x binaries for this fork.
+    const ENABLE_UPSTREAM_UPDATE_CHECK: bool = false;
+    if !ENABLE_UPSTREAM_UPDATE_CHECK {
+        return;
+    }
     const ONE_DAY_IN_SECONDS: u64 = 60 * 60 * 24;
     std::thread::spawn(move || loop {
         std::thread::spawn(move || allow_err!(check_software_update_()));

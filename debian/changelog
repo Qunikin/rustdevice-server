@@ -1,4 +1,4 @@
-rustdesk-server (1.1.17) UNRELEASED; urgency=medium
+rustdevice-server (0.4.0~beta) UNRELEASED; urgency=medium
 
   * Fix more UDP reflection/amplification
 
