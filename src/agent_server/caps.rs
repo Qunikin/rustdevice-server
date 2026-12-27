@@ -1,0 +1,248 @@
+// Strict host capability validation for the bridge's `agent_status.hostCapabilities` document
+// (exposed as `host_capabilities` on `/api/dsh`, task-29 schema 1). Only known keys, fixed types,
+// documented enum values and bounded identifiers are accepted; unknown keys or wrong types, enums
+// or ranges reject the whole document (the previous valid document is kept) and the payload is
+// never logged. This keeps `/api/dsh` shaped exactly as the client expects.
+
+use serde_json::Value;
+
+pub(crate) const MAX_CAPABILITIES_BYTES: usize = 16 * 1024;
+const CAPABILITY_OS: [&str; 4] = ["linux", "windows", "macos", "android"];
+const CAPABILITY_BACKENDS: [&str; 3] = ["windows-idd", "gnome-portal", "none"];
+const SUNSHINE_REASONS: [&str; 5] = [
+    "sunshine_not_installed",
+    "sunshine_not_enabled",
+    "sunshine_not_running",
+    "sunshine_state_unverified",
+    "unsupported_platform",
+];
+const VIRTUAL_DISPLAY_REASONS: [&str; 6] = [
+    "portal_unavailable",
+    "gnome_portal_virtual_source_type_not_advertised",
+    "gnome_portal_virtual_source_type_advertised_not_implemented",
+    "unsupported_desktop",
+    "vdd_driver_missing",
+    "unsupported_platform",
+];
+
+/// Short identifier made of `[A-Za-z0-9._+-]`; shared by host capability fields and the
+/// supervisor `version` reported in `agent_status`.
+pub(crate) fn bounded_identifier_text(text: &str, max_chars: usize) -> bool {
+    !text.is_empty()
+        && text.chars().count() <= max_chars
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+}
+
+fn bounded_identifier(value: &Value, max_chars: usize) -> bool {
+    value
+        .as_str()
+        .map(|text| bounded_identifier_text(text, max_chars))
+        .unwrap_or(false)
+}
+
+fn exact_keys(object: &serde_json::Map<String, Value>, expected: &[&str]) -> bool {
+    object.len() == expected.len() && expected.iter().all(|key| object.contains_key(*key))
+}
+
+/// All keys must be in `allowed`; presence of required keys is checked separately so
+/// older documents (without newly added optional keys) stay valid.
+fn keys_within(object: &serde_json::Map<String, Value>, allowed: &[&str]) -> bool {
+    object.keys().all(|key| allowed.contains(&key.as_str()))
+}
+
+/// Short code-like token for the runtime supervisor snapshot: no paths, spaces or secrets.
+fn code_token(value: &Value, max_chars: usize) -> bool {
+    match value.as_str() {
+        Some(text) => {
+            !text.is_empty()
+                && text.chars().count() <= max_chars
+                && text
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '+'))
+        }
+        None => false,
+    }
+}
+
+fn iso8601_utc(value: &Value) -> bool {
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    let len = text.chars().count();
+    (20..=32).contains(&len)
+        && text.ends_with('Z')
+        && text
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '-' | ':' | 'T' | '.' | 'Z'))
+}
+
+fn bool_field(object: &serde_json::Map<String, Value>, key: &str) -> bool {
+    matches!(object.get(key), Some(Value::Bool(_)))
+}
+
+fn reason_field(object: &serde_json::Map<String, Value>, key: &str, allowed: &[&str]) -> bool {
+    match object.get(key) {
+        Some(Value::Null) => true,
+        Some(Value::String(text)) => allowed.contains(&text.as_str()),
+        _ => false,
+    }
+}
+
+pub(crate) fn parse_host_capabilities(value: &Value) -> Result<Value, &'static str> {
+    let Some(object) = value.as_object() else {
+        return Err("host capabilities must be a JSON object");
+    };
+    if value.to_string().len() > MAX_CAPABILITIES_BYTES {
+        return Err("host capabilities payload is too large");
+    }
+    if !exact_keys(
+        object,
+        &["host", "schema", "sunshine", "updated_at", "virtual_display"],
+    ) {
+        return Err(
+            "host capabilities must have exactly host, schema, sunshine, updated_at and virtual_display",
+        );
+    }
+    if object.get("schema").and_then(Value::as_u64) != Some(1) {
+        return Err("host capabilities schema must be 1");
+    }
+    if !matches!(object.get("updated_at"), Some(v) if iso8601_utc(v)) {
+        return Err("host capabilities updated_at must be an ISO8601 UTC timestamp");
+    }
+    let Some(Value::Object(host)) = object.get("host") else {
+        return Err("host capabilities host must be an object");
+    };
+    if !exact_keys(host, &["arch", "os"]) {
+        return Err("host capabilities host must have exactly os and arch");
+    }
+    if !matches!(host.get("os").and_then(Value::as_str), Some(os) if CAPABILITY_OS.contains(&os)) {
+        return Err("host capabilities host.os is not a known platform");
+    }
+    if !matches!(host.get("arch"), Some(v) if bounded_identifier(v, 32)) {
+        return Err("host capabilities host.arch must be a short identifier");
+    }
+    let Some(Value::Object(sunshine)) = object.get("sunshine") else {
+        return Err("host capabilities sunshine must be an object");
+    };
+    if !["enabled", "installed", "reason", "running", "version"]
+        .iter()
+        .all(|key| sunshine.contains_key(*key))
+        || !keys_within(
+            sunshine,
+            &[
+                "enabled",
+                "engine",
+                "installed",
+                "managed",
+                "reason",
+                "running",
+                "version",
+                "whitelisted",
+            ],
+        )
+    {
+        return Err(
+            "host capabilities sunshine must have installed, enabled, running, version and reason (optional managed, engine, whitelisted)",
+        );
+    }
+    if !bool_field(sunshine, "installed")
+        || !bool_field(sunshine, "enabled")
+        || !bool_field(sunshine, "running")
+    {
+        return Err("host capabilities sunshine installed/enabled/running must be booleans");
+    }
+    if !matches!(sunshine.get("version"), Some(Value::Null))
+        && !matches!(sunshine.get("version"), Some(v) if bounded_identifier(v, 32))
+    {
+        return Err("host capabilities sunshine.version must be null or a short version string");
+    }
+    if !reason_field(sunshine, "reason", &SUNSHINE_REASONS) {
+        return Err("host capabilities sunshine.reason is not a known reason code");
+    }
+    match sunshine.get("engine") {
+        None => {}
+        Some(Value::String(engine))
+            if matches!(engine.as_str(), "not_integrated" | "available" | "unknown") => {}
+        _ => {
+            return Err(
+                "host capabilities sunshine.engine must be not_integrated, available or unknown",
+            )
+        }
+    }
+    match sunshine.get("whitelisted") {
+        None | Some(Value::Bool(_)) => {}
+        Some(_) => return Err("host capabilities sunshine.whitelisted must be a boolean"),
+    }
+    if let Some(managed) = sunshine.get("managed") {
+        if !managed.is_null() {
+            let Some(managed) = managed.as_object() else {
+                return Err("host capabilities sunshine.managed must be an object or null");
+            };
+            if !["installed", "state"].iter().all(|key| managed.contains_key(*key))
+                || !keys_within(
+                    managed,
+                    &["health_ok", "installed", "last_error", "state", "version"],
+                )
+            {
+                return Err(
+                    "host capabilities sunshine.managed must have state and installed (optional version, health_ok, last_error)",
+                );
+            }
+            if !matches!(managed.get("state").and_then(Value::as_str), Some(state) if code_token(&Value::String(state.to_owned()), 32))
+            {
+                return Err("host capabilities sunshine.managed.state must be a short state identifier");
+            }
+            if !bool_field(managed, "installed") {
+                return Err("host capabilities sunshine.managed.installed must be a boolean");
+            }
+            match managed.get("version") {
+                None | Some(Value::Null) => {}
+                Some(version) if bounded_identifier(version, 32) => {}
+                Some(_) => {
+                    return Err(
+                        "host capabilities sunshine.managed.version must be null or a short version string",
+                    )
+                }
+            }
+            match managed.get("health_ok") {
+                None | Some(Value::Null) | Some(Value::Bool(_)) => {}
+                Some(_) => {
+                    return Err("host capabilities sunshine.managed.health_ok must be null or a boolean")
+                }
+            }
+            match managed.get("last_error") {
+                None | Some(Value::Null) => {}
+                Some(error) if code_token(error, 64) => {}
+                Some(_) => {
+                    return Err(
+                        "host capabilities sunshine.managed.last_error must be null or a short code token",
+                    )
+                }
+            }
+        }
+    }
+    let Some(Value::Object(virtual_display)) = object.get("virtual_display") else {
+        return Err("host capabilities virtual_display must be an object");
+    };
+    if !exact_keys(
+        virtual_display,
+        &["available", "backend", "installed", "reason"],
+    ) {
+        return Err(
+            "host capabilities virtual_display must have exactly backend, available, installed and reason",
+        );
+    }
+    if !matches!(virtual_display.get("backend").and_then(Value::as_str), Some(backend) if CAPABILITY_BACKENDS.contains(&backend))
+    {
+        return Err("host capabilities virtual_display.backend is not a known backend");
+    }
+    if !bool_field(virtual_display, "available") || !bool_field(virtual_display, "installed") {
+        return Err("host capabilities virtual_display available/installed must be booleans");
+    }
+    if !reason_field(virtual_display, "reason", &VIRTUAL_DISPLAY_REASONS) {
+        return Err("host capabilities virtual_display.reason is not a known reason code");
+    }
+    Ok(value.clone())
+}
