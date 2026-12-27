@@ -1024,6 +1024,26 @@ fn exact_keys(object: &serde_json::Map<String, Value>, expected: &[&str]) -> boo
     object.len() == expected.len() && expected.iter().all(|key| object.contains_key(*key))
 }
 
+/// All keys must be in `allowed`; presence of required keys is checked separately so
+/// older documents (without newly added optional keys) stay valid.
+fn keys_within(object: &serde_json::Map<String, Value>, allowed: &[&str]) -> bool {
+    object.keys().all(|key| allowed.contains(&key.as_str()))
+}
+
+/// Short code-like token for the runtime supervisor snapshot: no paths, spaces or secrets.
+fn code_token(value: &Value, max_chars: usize) -> bool {
+    match value.as_str() {
+        Some(text) => {
+            !text.is_empty()
+                && text.chars().count() <= max_chars
+                && text
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '+'))
+        }
+        None => false,
+    }
+}
+
 fn bounded_identifier(value: &Value, max_chars: usize) -> bool {
     match value.as_str() {
         Some(text) => {
@@ -1101,12 +1121,25 @@ fn parse_host_capabilities(value: &Value) -> Result<Value, &'static str> {
     let Some(Value::Object(sunshine)) = object.get("sunshine") else {
         return Err("host capabilities sunshine must be an object");
     };
-    if !exact_keys(
-        sunshine,
-        &["enabled", "installed", "reason", "running", "version"],
-    ) {
+    if !["enabled", "installed", "reason", "running", "version"]
+        .iter()
+        .all(|key| sunshine.contains_key(*key))
+        || !keys_within(
+            sunshine,
+            &[
+                "enabled",
+                "engine",
+                "installed",
+                "managed",
+                "reason",
+                "running",
+                "version",
+                "whitelisted",
+            ],
+        )
+    {
         return Err(
-            "host capabilities sunshine must have exactly installed, enabled, running, version and reason",
+            "host capabilities sunshine must have installed, enabled, running, version and reason (optional managed, engine, whitelisted)",
         );
     }
     if !bool_field(sunshine, "installed")
@@ -1122,6 +1155,68 @@ fn parse_host_capabilities(value: &Value) -> Result<Value, &'static str> {
     }
     if !reason_field(sunshine, "reason", &SUNSHINE_REASONS) {
         return Err("host capabilities sunshine.reason is not a known reason code");
+    }
+    match sunshine.get("engine") {
+        None => {}
+        Some(Value::String(engine))
+            if matches!(engine.as_str(), "not_integrated" | "available" | "unknown") => {}
+        _ => {
+            return Err(
+                "host capabilities sunshine.engine must be not_integrated, available or unknown",
+            )
+        }
+    }
+    match sunshine.get("whitelisted") {
+        None | Some(Value::Bool(_)) => {}
+        Some(_) => return Err("host capabilities sunshine.whitelisted must be a boolean"),
+    }
+    if let Some(managed) = sunshine.get("managed") {
+        if !managed.is_null() {
+            let Some(managed) = managed.as_object() else {
+                return Err("host capabilities sunshine.managed must be an object or null");
+            };
+            if !["installed", "state"].iter().all(|key| managed.contains_key(*key))
+                || !keys_within(
+                    managed,
+                    &["health_ok", "installed", "last_error", "state", "version"],
+                )
+            {
+                return Err(
+                    "host capabilities sunshine.managed must have state and installed (optional version, health_ok, last_error)",
+                );
+            }
+            if !matches!(managed.get("state").and_then(Value::as_str), Some(state) if code_token(&Value::String(state.to_owned()), 32))
+            {
+                return Err("host capabilities sunshine.managed.state must be a short state identifier");
+            }
+            if !bool_field(managed, "installed") {
+                return Err("host capabilities sunshine.managed.installed must be a boolean");
+            }
+            match managed.get("version") {
+                None | Some(Value::Null) => {}
+                Some(version) if bounded_identifier(version, 32) => {}
+                Some(_) => {
+                    return Err(
+                        "host capabilities sunshine.managed.version must be null or a short version string",
+                    )
+                }
+            }
+            match managed.get("health_ok") {
+                None | Some(Value::Null) | Some(Value::Bool(_)) => {}
+                Some(_) => {
+                    return Err("host capabilities sunshine.managed.health_ok must be null or a boolean")
+                }
+            }
+            match managed.get("last_error") {
+                None | Some(Value::Null) => {}
+                Some(error) if code_token(error, 64) => {}
+                Some(_) => {
+                    return Err(
+                        "host capabilities sunshine.managed.last_error must be null or a short code token",
+                    )
+                }
+            }
+        }
     }
     let Some(Value::Object(virtual_display)) = object.get("virtual_display") else {
         return Err("host capabilities virtual_display must be an object");
@@ -2311,6 +2406,22 @@ mod tests {
         windows["sunshine"] = json!({"installed": false, "enabled": false, "running": false, "version": null, "reason": "sunshine_not_installed"});
         windows["virtual_display"] = json!({"backend": "windows-idd", "available": false, "installed": false, "reason": "vdd_driver_missing"});
         assert!(parse_host_capabilities(&windows).is_ok());
+        // 0.5.1 runtime fields are optional and accepted when well-formed.
+        let mut runtime = valid_capabilities();
+        runtime["sunshine"]["managed"] = json!({
+            "state": "running",
+            "installed": true,
+            "version": "2026.914.233613",
+            "health_ok": true,
+            "last_error": null
+        });
+        runtime["sunshine"]["engine"] = json!("not_integrated");
+        runtime["sunshine"]["whitelisted"] = json!(true);
+        assert!(parse_host_capabilities(&runtime).is_ok());
+        let mut null_managed = valid_capabilities();
+        null_managed["sunshine"]["managed"] = json!(null);
+        null_managed["sunshine"]["engine"] = json!("unknown");
+        assert!(parse_host_capabilities(&null_managed).is_ok());
         assert!(parse_host_capabilities(&json!(null)).is_err());
         assert!(parse_host_capabilities(&json!(["dsh"])).is_err());
         assert!(parse_host_capabilities(&json!("dsh")).is_err());
@@ -2354,6 +2465,38 @@ mod tests {
         let mut extra_sun = valid_capabilities();
         extra_sun["sunshine"]["extra"] = json!(true);
         cases.push(("extra sunshine key", extra_sun));
+        let mut bad_engine = valid_capabilities();
+        bad_engine["sunshine"]["engine"] = json!("beta");
+        cases.push(("unknown engine", bad_engine));
+        let mut bad_whitelist = valid_capabilities();
+        bad_whitelist["sunshine"]["whitelisted"] = json!("yes");
+        cases.push(("string whitelisted", bad_whitelist));
+        let mut bad_managed_type = valid_capabilities();
+        bad_managed_type["sunshine"]["managed"] = json!("running");
+        cases.push(("string managed", bad_managed_type));
+        let mut bad_managed_missing = valid_capabilities();
+        bad_managed_missing["sunshine"]["managed"] = json!({"state": "running"});
+        cases.push(("managed missing installed", bad_managed_missing));
+        let mut bad_managed_extra = valid_capabilities();
+        bad_managed_extra["sunshine"]["managed"] =
+            json!({"state": "running", "installed": true, "extra": 1});
+        cases.push(("managed extra key", bad_managed_extra));
+        let mut bad_managed_state = valid_capabilities();
+        bad_managed_state["sunshine"]["managed"] =
+            json!({"state": "running/../../x", "installed": true});
+        cases.push(("bad managed state", bad_managed_state));
+        let mut bad_managed_error = valid_capabilities();
+        bad_managed_error["sunshine"]["managed"] =
+            json!({"state": "failed", "installed": true, "last_error": "token=abc"});
+        cases.push(("bad managed last_error", bad_managed_error));
+        let mut bad_managed_health = valid_capabilities();
+        bad_managed_health["sunshine"]["managed"] =
+            json!({"state": "running", "installed": true, "health_ok": "yes"});
+        cases.push(("bad managed health_ok", bad_managed_health));
+        let mut bad_managed_version = valid_capabilities();
+        bad_managed_version["sunshine"]["managed"] =
+            json!({"state": "running", "installed": true, "version": "v".repeat(33)});
+        cases.push(("overlong managed version", bad_managed_version));
         let mut bad_backend = valid_capabilities();
         bad_backend["virtual_display"]["backend"] = json!("x11");
         cases.push(("unknown backend", bad_backend));

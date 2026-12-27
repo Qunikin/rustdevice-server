@@ -186,6 +186,17 @@ http://<hub>:21122/dsh/<device-id>/?token=<hub-token>
   the old bridge connection (`ws_sessions` cleanup; P2-1 open-vs-replace race remains documented).
   `/dsh` proxy/direct/hub reject leading-`/` paths containing `//`, `@`, or `\` with 404. Hub unit
   tests 11/11. `AGENT_SERVER_VERSION`/`--help` remain `0.1.0`; protocol `1.5.5`, capabilities schema 1.
+- **0.5.1 — optional Sunshine runtime capabilities**: `sunshine` keeps the legacy five keys
+  (`installed`, `enabled`, `running`, `version`, `reason`) required and may add optional `managed`
+  (object or `null`: `state` + `installed` required; optional `version`, `health_ok`, `last_error`;
+  short code-like tokens only, no paths/spaces), `engine` (`not_integrated` | `available` |
+  `unknown`) and `whitelisted` (bool). Old five-key payloads stay valid; a malformed optional key
+  rejects the whole payload (previous value kept, fixed reason only, no payload logged). Live hub
+  verification: 8-field payload relayed verbatim, malformed optionals rejected, old payload
+  accepted (hub unit tests 11/11, r73 e2e 162, legacy 130, live raw-WS 27/27; evidence
+  `debug/tmp/r91_hub_caps_report.md`). `managed` is a read-only snapshot of the host-side
+  supervisor state; the client never treats `engine=not_integrated` as selectable, so 0.5.1
+  keeps `Sunshine连接` disabled and the embedded engine lands in 0.5.2.
 - **Security boundary (0.5.0)**: the hub validates shape, size, schema and common secret patterns
   for `lastError`/`version`/`hostCapabilities` (0.5.0 closes the 0.4.3 P2-5 schema-whitelist gap),
   but redaction remains heuristic (short bare tokens may not be caught; `/api/dsh` is Bearer
@@ -233,8 +244,10 @@ README.
 This project implements presence, delegated-control signalling with in-memory session tracking, and
 the DSH web relay. 0.4.3 added DSH `agent_status` plus `agent`/`host_capabilities` on `/api/dsh`;
 0.5.0 (`b4cd3fa`) adds strict schema-1 validation/sanitization, `version` whitelist (`0.5.0-agent`),
-relay-WebSocket cleanup on DSH connection replacement, and `/@` path rejection; the managed
-`agent-host.mjs` supervisor lives in `rustdevice-dsh-bridge` 0.4.0 (`0.5.0-agent`). Remaining work:
+relay-WebSocket cleanup on DSH connection replacement, and `/@` path rejection; 0.5.1 adds optional
+`sunshine.managed`/`engine`/`whitelisted` (legacy five-key payloads still accepted; 8-field and
+malformed-optional cases verified live); the managed `agent-host.mjs` supervisor lives in
+`rustdevice-dsh-bridge` 0.4.0 (`0.5.0-agent`). Remaining work:
 
 - delegated sessions are in memory only: a hub restart drops them and relies on the target agent
   re-reporting active sessions after reconnect;
