@@ -1,5 +1,7 @@
 use std::{
     collections::HashMap,
+    ffi::OsString,
+    path::{Path as FsPath, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -24,6 +26,10 @@ use crate::caps::{parse_host_capabilities, MAX_CAPABILITIES_BYTES};
 use crate::dsh::{
     close_relay_ws_sessions, deliver_http_response, dsh_proxy, dsh_subpath, handle_register,
     parse_dsh_agents, DshAgent, DshDeviceSummary,
+};
+use crate::tailnet::{
+    read_tailnet_response, tailnet, tailnet_state_path_from, DEFAULT_TAILNET_STATE_PATH,
+    TAILNET_STATE_ENV,
 };
 
 fn agent_json() -> Value {
@@ -1158,4 +1164,477 @@ async fn dsh_proxy_with_hub_token_redirects_before_forwarding_codex_path() {
         "redirect keeps the agent subpath but drops the hub token"
     );
     assert!(response.headers().get(header::SET_COOKIE).is_some());
+}
+
+struct TailnetEnvGuard {
+    previous: Option<OsString>,
+}
+
+impl TailnetEnvGuard {
+    fn capture() -> Self {
+        Self {
+            previous: std::env::var_os(TAILNET_STATE_ENV),
+        }
+    }
+
+    fn set(&self, path: &FsPath) {
+        std::env::set_var(TAILNET_STATE_ENV, path);
+    }
+}
+
+impl Drop for TailnetEnvGuard {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(value) => std::env::set_var(TAILNET_STATE_ENV, value),
+            None => std::env::remove_var(TAILNET_STATE_ENV),
+        }
+    }
+}
+
+fn tailnet_state_json(control_url: &str, host_tailnet_ip: &str, updated_at: &str) -> Value {
+    json!({
+        "schema": 1,
+        "control_url": control_url,
+        "host_tailnet_ip": host_tailnet_ip,
+        "host_id": host_tailnet_ip,
+        "enrollment": {"authkey_file": "authkey-tablet.txt"},
+        "served_ports": [21122, 21123],
+        "updated_at": updated_at,
+    })
+}
+
+fn write_tailnet_state(
+    path: &FsPath,
+    control_url: &str,
+    host_tailnet_ip: &str,
+    authkey_file: &str,
+    updated_at: &str,
+) {
+    let mut state = tailnet_state_json(control_url, host_tailnet_ip, updated_at);
+    state["enrollment"] = json!({"authkey_file": authkey_file});
+    std::fs::write(path, state.to_string()).expect("write tailnet state");
+}
+
+fn write_state_enrollment(path: &FsPath, enrollment: Option<Value>) {
+    let mut state = tailnet_state_json(
+        "http://10.222.137.205:8080",
+        "100.64.0.1",
+        "2026-12-28T14:47:00Z",
+    );
+    match enrollment {
+        Some(enrollment) => state["enrollment"] = enrollment,
+        None => {
+            state
+                .as_object_mut()
+                .expect("state object")
+                .remove("enrollment");
+        }
+    }
+    std::fs::write(path, state.to_string()).expect("write tailnet state");
+}
+
+fn tailnet_auth_key(state_path: &FsPath) -> Value {
+    read_tailnet_response(state_path)
+        .expect("tailnet state is valid")
+        .get("enrollment")
+        .and_then(|enrollment| enrollment.get("authKey"))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+async fn tailnet_endpoint_requires_bearer_auth() {
+    let state = Arc::new(test_state_with_token(Some("hub-secret")));
+    for headers in [HeaderMap::new(), bearer_headers("wrong-secret")] {
+        let (status, body) = tailnet(headers, State(state.clone()))
+            .await
+            .expect_err("tailnet requires auth");
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body.0["error"], json!("unauthorized"));
+    }
+}
+
+#[tokio::test]
+async fn tailnet_endpoint_reads_state_and_authkey_via_env_without_caching() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state_path = temp.path().join("tailnet.json");
+    let authkey_path = temp.path().join("authkey-tablet.txt");
+    std::fs::write(&authkey_path, "tskey-auth-abc123_XYZ\n").expect("write authkey");
+    write_tailnet_state(
+        &state_path,
+        "http://10.222.137.205:8080",
+        "100.64.0.1",
+        "authkey-tablet.txt",
+        "2026-12-28T14:47:00Z",
+    );
+    let guard = TailnetEnvGuard::capture();
+    guard.set(&state_path);
+    let state = Arc::new(test_state_with_token(Some("hub-secret")));
+
+    let response = tailnet(bearer_headers("hub-secret"), State(state.clone()))
+        .await
+        .expect("tailnet available");
+    let body = response.0;
+    assert_eq!(body["schema"], json!(1));
+    assert_eq!(body["controlUrl"], json!("http://10.222.137.205:8080"));
+    assert_eq!(body["hostTailnetIp"], json!("100.64.0.1"));
+    assert_eq!(body["enrollment"]["authKey"], json!("tskey-auth-abc123_XYZ"));
+    assert_eq!(body["updatedAt"], json!("2026-12-28T14:47:00Z"));
+    let keys: Vec<&str> = body
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        vec!["controlUrl", "enrollment", "hostTailnetIp", "schema", "updatedAt"]
+    );
+    assert_eq!(
+        body["enrollment"]
+            .as_object()
+            .expect("enrollment object")
+            .len(),
+        1,
+        "only authKey is exposed under enrollment"
+    );
+    let rendered = body.to_string();
+    assert!(!rendered.contains("served_ports"));
+    assert!(!rendered.contains("host_id"));
+    assert!(!rendered.contains("authkey_file"));
+
+    // No caching: rewriting state/authkey is visible on the next request.
+    write_tailnet_state(
+        &state_path,
+        "https://control.example:8443/",
+        "100.64.0.2",
+        "authkey-tablet.txt",
+        "2026-12-28T15:00:00Z",
+    );
+    std::fs::write(&authkey_path, "tskey-auth-NEWKEY_999").expect("rewrite authkey");
+    let second = tailnet(bearer_headers("hub-secret"), State(state.clone()))
+        .await
+        .expect("updated tailnet");
+    assert_eq!(second.0["controlUrl"], json!("https://control.example:8443/"));
+    assert_eq!(second.0["hostTailnetIp"], json!("100.64.0.2"));
+    assert_eq!(second.0["enrollment"]["authKey"], json!("tskey-auth-NEWKEY_999"));
+    assert_eq!(second.0["updatedAt"], json!("2026-12-28T15:00:00Z"));
+
+    // A missing authkey file is not an error: the state still answers 200 with authKey null.
+    std::fs::remove_file(&authkey_path).expect("remove authkey");
+    let no_key = tailnet(bearer_headers("hub-secret"), State(state.clone()))
+        .await
+        .expect("state without authkey still available");
+    assert_eq!(no_key.0["enrollment"]["authKey"], Value::Null);
+
+    // Missing state file → 404 tailnet_unavailable (fixed body, no path/content).
+    let missing = temp.path().join("missing-state.json");
+    guard.set(&missing);
+    let (status, body) = tailnet(bearer_headers("hub-secret"), State(state.clone()))
+        .await
+        .expect_err("missing state");
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body.0, json!({"error": "tailnet_unavailable"}));
+
+    // Invalid JSON containing a secret-like marker → 404 without leaking anything.
+    let broken = temp.path().join("broken-state.json");
+    std::fs::write(
+        &broken,
+        "{\"schema\":1,\"secret\":\"tskey-auth-LEAKME\", not-json",
+    )
+    .expect("write broken state");
+    guard.set(&broken);
+    let (status, body) = tailnet(bearer_headers("hub-secret"), State(state.clone()))
+        .await
+        .expect_err("broken state");
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body.0, json!({"error": "tailnet_unavailable"}));
+    let rendered = body.0.to_string();
+    assert!(!rendered.contains("LEAKME"));
+    assert!(!rendered.contains("broken-state"));
+    assert!(!rendered.contains("schema"));
+    drop(guard);
+}
+
+#[test]
+fn tailnet_state_validation_rejects_invalid_documents() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("tailnet.json");
+    let base = || {
+        tailnet_state_json(
+            "http://10.222.137.205:8080",
+            "100.64.0.1",
+            "2026-12-28T14:47:00Z",
+        )
+    };
+    let mutate = |key: &str, value: Value| {
+        let mut state = base();
+        state[key] = value;
+        state
+    };
+    let cases: Vec<(&str, Value)> = vec![
+        ("schema 2", mutate("schema", json!(2))),
+        ("schema string", mutate("schema", json!("1"))),
+        ("empty control_url", mutate("control_url", json!(""))),
+        (
+            "non-http control_url",
+            mutate("control_url", json!("ftp://10.0.0.1:8080")),
+        ),
+        (
+            "control_url with space",
+            mutate("control_url", json!("http://10.0.0.1:8080 /x")),
+        ),
+        (
+            "control_url without host",
+            mutate("control_url", json!("http://")),
+        ),
+        (
+            "control_url too long",
+            mutate(
+                "control_url",
+                json!(format!("http://{}", "a".repeat(520))),
+            ),
+        ),
+        ("bad host ip", mutate("host_tailnet_ip", json!("not-an-ip"))),
+        (
+            "host ip with prefix",
+            mutate("host_tailnet_ip", json!("100.64.0.1/32")),
+        ),
+        ("empty host ip", mutate("host_tailnet_ip", json!(""))),
+        ("empty updated_at", mutate("updated_at", json!(""))),
+        ("blank updated_at", mutate("updated_at", json!("   "))),
+        (
+            "updated_at with newline",
+            mutate("updated_at", json!("2026-12-28\n14:47")),
+        ),
+        (
+            "updated_at too long",
+            mutate("updated_at", json!("x".repeat(129))),
+        ),
+        ("host ip number", mutate("host_tailnet_ip", json!(123))),
+        ("control_url number", mutate("control_url", json!(123))),
+        ("updated_at null", mutate("updated_at", Value::Null)),
+    ];
+    for (label, document) in &cases {
+        std::fs::write(&path, document.to_string()).expect("write state");
+        assert!(
+            read_tailnet_response(&path).is_err(),
+            "{label} should be unavailable"
+        );
+    }
+
+    for key in ["schema", "control_url", "host_tailnet_ip", "updated_at"] {
+        let mut state = base();
+        state.as_object_mut().expect("object").remove(key);
+        std::fs::write(&path, state.to_string()).expect("write state");
+        assert!(
+            read_tailnet_response(&path).is_err(),
+            "missing {key} should be unavailable"
+        );
+    }
+
+    std::fs::write(&path, "not json at all").expect("write invalid json");
+    assert!(read_tailnet_response(&path).is_err(), "invalid JSON unavailable");
+    std::fs::write(&path, json!([base()]).to_string()).expect("write array");
+    assert!(read_tailnet_response(&path).is_err(), "non-object state unavailable");
+
+    // State files larger than 64 KiB are rejected before parsing.
+    let mut huge = base();
+    huge["pad"] = json!("x".repeat(64 * 1024 + 16));
+    std::fs::write(&path, huge.to_string()).expect("write huge state");
+    assert!(read_tailnet_response(&path).is_err(), "oversize state unavailable");
+
+    assert!(
+        read_tailnet_response(temp.path()).is_err(),
+        "directory state unavailable"
+    );
+    assert!(
+        read_tailnet_response(&temp.path().join("missing.json")).is_err(),
+        "missing state unavailable"
+    );
+
+    #[cfg(unix)]
+    {
+        let real = temp.path().join("real-tailnet.json");
+        let link = temp.path().join("link-tailnet.json");
+        std::fs::write(&real, base().to_string()).expect("write real state");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink state");
+        assert!(
+            read_tailnet_response(&link).is_err(),
+            "symlinked state unavailable"
+        );
+    }
+
+    // Baseline still passes; HTTPS control URLs, IPv6 host IPs and unknown fields are accepted.
+    std::fs::write(&path, base().to_string()).expect("write baseline");
+    let response = read_tailnet_response(&path).expect("baseline state valid");
+    assert_eq!(response["schema"], json!(1));
+
+    let mut ipv6 = base();
+    ipv6["control_url"] = json!("https://control.example:8443");
+    ipv6["host_tailnet_ip"] = json!("fd7a:115c:a1e0::1");
+    ipv6["host_id"] = json!("host-node");
+    ipv6["unknown_field"] = json!({"ignored": true});
+    std::fs::write(&path, ipv6.to_string()).expect("write ipv6 state");
+    let response = read_tailnet_response(&path).expect("ipv6/unknown-field state valid");
+    assert_eq!(response["controlUrl"], json!("https://control.example:8443"));
+    assert_eq!(response["hostTailnetIp"], json!("fd7a:115c:a1e0::1"));
+    assert!(!response.to_string().contains("unknown_field"));
+}
+
+#[test]
+fn tailnet_authkey_validation_and_missing_key_returns_null() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state_dir = temp.path().join("state");
+    std::fs::create_dir_all(&state_dir).expect("create state dir");
+    let state_path = state_dir.join("tailnet.json");
+    let key_path = state_dir.join("authkey-tablet.txt");
+    let write_key = |text: &str| std::fs::write(&key_path, text).expect("write authkey");
+    let set_key_file = |authkey_file: &str| {
+        write_state_enrollment(&state_path, Some(json!({"authkey_file": authkey_file})));
+    };
+
+    // Relative authkey_file resolves against the state file's directory; content is trimmed.
+    write_key("  tskey-auth-abc123_XYZ-9 \n");
+    set_key_file("authkey-tablet.txt");
+    assert_eq!(tailnet_auth_key(&state_path), json!("tskey-auth-abc123_XYZ-9"));
+
+    // "./name" and nested relative paths resolve under the state directory.
+    set_key_file("./authkey-tablet.txt");
+    assert_eq!(tailnet_auth_key(&state_path), json!("tskey-auth-abc123_XYZ-9"));
+    let nested = state_dir.join("keys");
+    std::fs::create_dir_all(&nested).expect("create keys dir");
+    std::fs::write(nested.join("nested.txt"), "tskey-auth-NESTED-1").expect("write nested key");
+    set_key_file("keys/nested.txt");
+    assert_eq!(tailnet_auth_key(&state_path), json!("tskey-auth-NESTED-1"));
+
+    // Absolute authkey_file paths are accepted.
+    let absolute_key = temp.path().join("absolute-authkey.txt");
+    std::fs::write(&absolute_key, "tskey-auth-ABS_key_1").expect("write absolute key");
+    set_key_file(&absolute_key.to_string_lossy());
+    assert_eq!(tailnet_auth_key(&state_path), json!("tskey-auth-ABS_key_1"));
+
+    // Missing/empty/directory authkey files yield null while the state remains valid.
+    for authkey_file in ["missing-authkey.txt", "", ".", "keys/"] {
+        set_key_file(authkey_file);
+        let response =
+            read_tailnet_response(&state_path).expect("state remains valid without key");
+        assert_eq!(
+            response["enrollment"]["authKey"],
+            Value::Null,
+            "authkey_file={authkey_file:?}"
+        );
+    }
+    write_state_enrollment(
+        &state_path,
+        Some(json!({"authkey_file": temp.path().to_string_lossy()})),
+    );
+    assert_eq!(tailnet_auth_key(&state_path), Value::Null);
+
+    // Traversal (`..`) is rejected even when the target file exists.
+    let outside_key = temp.path().join("outside-authkey.txt");
+    std::fs::write(&outside_key, "tskey-auth-OUTSIDE-1").expect("write outside key");
+    for traversal in [
+        "../outside-authkey.txt".to_owned(),
+        "keys/../../outside-authkey.txt".to_owned(),
+        format!("{}/../outside-authkey.txt", state_dir.display()),
+        format!("{}/state/../outside-authkey.txt", temp.path().display()),
+    ] {
+        set_key_file(&traversal);
+        assert_eq!(
+            tailnet_auth_key(&state_path),
+            Value::Null,
+            "traversal rejected: {traversal}"
+        );
+    }
+
+    // Invalid key text is rejected (null) and never echoed in the response.
+    let invalid_keys = [
+        "not-a-tskey".to_owned(),
+        "tskey-auth-".to_owned(),
+        "tskey-auth-bad key".to_owned(),
+        "tskey-auth-bad\nkey".to_owned(),
+        "tskey-auth-bad!".to_owned(),
+        "tskey-auth-密钥".to_owned(),
+        format!("tskey-auth-{}", "a".repeat(246)), // 257 bytes
+    ];
+    for invalid in &invalid_keys {
+        write_key(invalid);
+        set_key_file("authkey-tablet.txt");
+        let response =
+            read_tailnet_response(&state_path).expect("state valid with unusable key");
+        assert_eq!(
+            response["enrollment"]["authKey"],
+            Value::Null,
+            "invalid key accepted: {invalid:?}"
+        );
+        let rendered = response.to_string();
+        assert!(!rendered.contains("bad key"));
+        assert!(!rendered.contains("密钥"));
+        assert!(!rendered.contains(&"a".repeat(246)));
+    }
+
+    // 256 bytes is the inclusive boundary; a larger key file is unavailable.
+    let max_key = format!("tskey-auth-{}", "a".repeat(245));
+    assert_eq!(max_key.len(), 256);
+    write_key(&max_key);
+    assert_eq!(tailnet_auth_key(&state_path), json!(max_key));
+    write_key(&format!("tskey-auth-{}", "b".repeat(1100)));
+    assert_eq!(tailnet_auth_key(&state_path), Value::Null);
+
+    #[cfg(unix)]
+    {
+        let real_key = temp.path().join("real-authkey.txt");
+        std::fs::write(&real_key, "tskey-auth-SYMLINK-1").expect("write real key");
+        let link = state_dir.join("linked-authkey.txt");
+        std::os::unix::fs::symlink(&real_key, &link).expect("symlink key");
+        set_key_file("linked-authkey.txt");
+        assert_eq!(
+            tailnet_auth_key(&state_path),
+            Value::Null,
+            "symlinked authkey rejected"
+        );
+    }
+
+    // Missing/odd enrollment shapes yield authKey null (the state itself stays valid).
+    write_state_enrollment(&state_path, None);
+    assert_eq!(tailnet_auth_key(&state_path), Value::Null);
+    for enrollment in [
+        Value::Null,
+        json!("not-an-object"),
+        json!({}),
+        json!({"authkey_file": 7}),
+        json!({"authkey_file": null}),
+    ] {
+        write_state_enrollment(&state_path, Some(enrollment));
+        assert_eq!(tailnet_auth_key(&state_path), Value::Null);
+    }
+}
+
+#[test]
+fn tailnet_state_path_defaults_and_env_override() {
+    assert_eq!(
+        DEFAULT_TAILNET_STATE_PATH,
+        "../debug/runtime/ts/tailnet.json"
+    );
+    assert_eq!(
+        tailnet_state_path_from(None),
+        PathBuf::from(DEFAULT_TAILNET_STATE_PATH)
+    );
+    assert_eq!(
+        tailnet_state_path_from(Some("")),
+        PathBuf::from(DEFAULT_TAILNET_STATE_PATH)
+    );
+    assert_eq!(
+        tailnet_state_path_from(Some("   ")),
+        PathBuf::from(DEFAULT_TAILNET_STATE_PATH)
+    );
+    assert_eq!(
+        tailnet_state_path_from(Some("/tmp/hub-tailnet.json")),
+        PathBuf::from("/tmp/hub-tailnet.json")
+    );
+    assert_eq!(
+        tailnet_state_path_from(Some("relative/tailnet.json")),
+        PathBuf::from("relative/tailnet.json")
+    );
 }
