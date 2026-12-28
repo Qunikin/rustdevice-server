@@ -8,7 +8,7 @@ use serde_json::Value;
 
 pub(crate) const MAX_CAPABILITIES_BYTES: usize = 16 * 1024;
 const CAPABILITY_OS: [&str; 4] = ["linux", "windows", "macos", "android"];
-const CAPABILITY_BACKENDS: [&str; 3] = ["windows-idd", "gnome-portal", "none"];
+const CAPABILITY_BACKENDS: [&str; 4] = ["windows-idd", "gnome-portal", "none", "xvfb"];
 const SUNSHINE_REASONS: [&str; 5] = [
     "sunshine_not_installed",
     "sunshine_not_enabled",
@@ -226,12 +226,27 @@ pub(crate) fn parse_host_capabilities(value: &Value) -> Result<Value, &'static s
     let Some(Value::Object(virtual_display)) = object.get("virtual_display") else {
         return Err("host capabilities virtual_display must be an object");
     };
-    if !exact_keys(
-        virtual_display,
-        &["available", "backend", "installed", "reason"],
-    ) {
+    // 0.5.3: the four original keys stay required; a bounded set of optional runtime fields
+    // (used by the Linux Xvfb virtual-display backend) is accepted when well-formed, while
+    // unknown keys and bad types/ranges still reject the whole document.
+    const VIRTUAL_DISPLAY_KEYS: [&str; 10] = [
+        "available",
+        "backend",
+        "installed",
+        "reason",
+        "running",
+        "display",
+        "width",
+        "height",
+        "sunshine_running",
+        "sunshine_ports",
+    ];
+    let has_required = ["available", "backend", "installed", "reason"]
+        .iter()
+        .all(|key| virtual_display.contains_key(*key));
+    if !has_required || !keys_within(virtual_display, &VIRTUAL_DISPLAY_KEYS) {
         return Err(
-            "host capabilities virtual_display must have exactly backend, available, installed and reason",
+            "host capabilities virtual_display must have backend, available, installed and reason plus only known optional runtime keys",
         );
     }
     if !matches!(virtual_display.get("backend").and_then(Value::as_str), Some(backend) if CAPABILITY_BACKENDS.contains(&backend))
@@ -243,6 +258,60 @@ pub(crate) fn parse_host_capabilities(value: &Value) -> Result<Value, &'static s
     }
     if !reason_field(virtual_display, "reason", &VIRTUAL_DISPLAY_REASONS) {
         return Err("host capabilities virtual_display.reason is not a known reason code");
+    }
+    for key in ["running", "sunshine_running"] {
+        if let Some(value) = virtual_display.get(key) {
+            if !value.is_boolean() {
+                return Err(
+                    "host capabilities virtual_display.running/sunshine_running must be booleans",
+                );
+            }
+        }
+    }
+    if let Some(value) = virtual_display.get("display") {
+        let valid = value
+            .as_str()
+            .map(|text| {
+                text.starts_with(':')
+                    && text.len() > 1
+                    && text.len() <= 8
+                    && text[1..].chars().all(|c| c.is_ascii_digit())
+            })
+            .unwrap_or(false);
+        if !valid {
+            return Err(
+                "host capabilities virtual_display.display must look like :N (1-8 chars)",
+            );
+        }
+    }
+    for key in ["width", "height"] {
+        if let Some(value) = virtual_display.get(key) {
+            let valid = value
+                .as_u64()
+                .map(|n| (1..=16384).contains(&n))
+                .unwrap_or(false);
+            if !valid {
+                return Err(
+                    "host capabilities virtual_display.width/height must be integers in 1..=16384",
+                );
+            }
+        }
+    }
+    if let Some(value) = virtual_display.get("sunshine_ports") {
+        let valid = value
+            .as_array()
+            .map(|ports| {
+                ports.len() <= 8
+                    && ports
+                        .iter()
+                        .all(|port| port.as_u64().map(|p| (1..=65535).contains(&p)).unwrap_or(false))
+            })
+            .unwrap_or(false);
+        if !valid {
+            return Err(
+                "host capabilities virtual_display.sunshine_ports must be up to 8 TCP/UDP port numbers",
+            );
+        }
     }
     Ok(value.clone())
 }

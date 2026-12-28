@@ -45,7 +45,7 @@ use agent::{
     cleanup_delegated_on_disconnect, dispatch_agent_message, list_delegated, send_control,
     ControlRecord, DshAgentStatus,
 };
-use dsh::{close_relay_ws_sessions, list_dsh, DshDirect};
+use dsh::{close_relay_ws_sessions, list_agents, list_dsh, DshAgent, DshDirect};
 
 // The hub ships as part of the main RustDevice server crate, but keeps its own reported version
 // so `/health`, `--help` and startup output stay compatible with existing 21122 deployments.
@@ -93,6 +93,8 @@ struct DeviceEntry {
     agent: Option<DshAgentStatus>,
     /// Validated host capability document (task-29 schema) forwarded by the bridge.
     host_capabilities: Option<Value>,
+    /// Validated remote agents advertised by the bridge's `register` message (e.g. DSH, Codex).
+    agents: Vec<DshAgent>,
 }
 
 impl DeviceEntry {
@@ -104,6 +106,16 @@ impl DeviceEntry {
             .map(|connection| connection.connection_id == connection_id)
             .unwrap_or(false)
     }
+}
+
+/// Drops bridge-reported state that must never outlive its `role=dsh` connection (direct listener,
+/// supervisor status, host capabilities and advertised agents). Used when a newer DSH bridge
+/// replaces the previous connection and when the owning connection disconnects.
+fn clear_dsh_state(entry: &mut DeviceEntry) {
+    entry.direct = None;
+    entry.agent = None;
+    entry.host_capabilities = None;
+    entry.agents.clear();
 }
 
 struct RoleConnection {
@@ -192,6 +204,7 @@ fn app(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/api/devices", get(list_devices))
         .route("/api/dsh", get(list_dsh))
+        .route("/api/agents", get(list_agents))
         .route("/api/delegated", get(list_delegated))
         .route("/api/control", post(send_control))
         .route("/ws/agent", get(ws_agent))
@@ -277,16 +290,15 @@ async fn handle_agent(
                 direct: None,
                 agent: None,
                 host_capabilities: None,
+                agents: Vec::new(),
             });
         // `name` is never empty: `ws_agent` falls back to the validated device id.
         entry.name = name;
         if role == "dsh" && entry.roles.contains_key("dsh") {
             // A newer DSH bridge replaces the previous connection; never keep advertising the old
-            // connection's direct listener, agent status or host capabilities until the new
-            // connection reports them.
-            entry.direct = None;
-            entry.agent = None;
-            entry.host_capabilities = None;
+            // connection's direct listener, agent status, host capabilities or agents until the
+            // new connection reports them.
+            clear_dsh_state(entry);
         }
         entry.roles.insert(
             role.clone(),
@@ -400,11 +412,9 @@ fn unregister(state: &AppState, device_id: &str, role: &str, connection_id: &str
         if matches {
             entry.roles.remove(role);
             if role == "dsh" {
-                // The bridge's direct listener, supervisor status and host capabilities die with
-                // its hub connection; never advertise data from a disconnected bridge.
-                entry.direct = None;
-                entry.agent = None;
-                entry.host_capabilities = None;
+                // The bridge's direct listener, supervisor status, host capabilities and agents
+                // die with its hub connection; never advertise data from a disconnected bridge.
+                clear_dsh_state(entry);
             }
         }
         matches
@@ -582,7 +592,7 @@ fn print_help() {
 RustDevice device-agent hub on port {DEFAULT_PORT}.\n\n\
 USAGE:\n  rustdevice-agent-server [--bind <ip>] [--port <port>] [--token <secret>]\n\n\
 OPTIONS:\n  --bind <ip>      Bind address (default 0.0.0.0 or RUSTDEVICE_AGENT_BIND)\n  --port <port>    Listen port (default 21122 or RUSTDEVICE_AGENT_PORT)\n  --token <secret> Shared agent token (required for non-loopback bind; also RUSTDEVICE_AGENT_TOKEN)\n  -h, --help       Show this help\n\n\
-ENDPOINTS:\n  GET  /health\n  GET  /api/devices\n  GET  /api/dsh\n  POST /api/control\n  WS   /ws/agent?device_id=...&role=client|dsh&token=...&name=...\n  GET  /dsh/<device_id>/?token=<hub-token>   (DSH web UI relay; sets a DSH relay cookie)\n  WS   /dsh/<device_id>/api/remote.mux      (DSH WebSocket relay)\n",
+ENDPOINTS:\n  GET  /health\n  GET  /api/devices\n  GET  /api/dsh\n  GET  /api/agents\n  POST /api/control\n  WS   /ws/agent?device_id=...&role=client|dsh&token=...&name=...\n  GET  /dsh/<device_id>/?token=<hub-token>   (DSH web UI relay; sets a DSH relay cookie)\n  WS   /dsh/<device_id>/api/remote.mux      (DSH WebSocket relay)\n",
         AGENT_SERVER_VERSION
     );
 }

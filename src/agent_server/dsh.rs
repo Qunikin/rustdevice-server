@@ -69,9 +69,30 @@ pub(crate) struct DshDirect {
     token: String,
 }
 
+/// Maximum number of remote agents a bridge may advertise in one `register` message.
+const MAX_DSH_AGENTS: usize = 8;
+/// `[a-z0-9_-]{1,16}` tokens (id, kind, state).
+const DSH_AGENT_TOKEN_MAX_CHARS: usize = 16;
+/// `[a-z0-9_-]{1,24}/` path prefix segment.
+const DSH_AGENT_PATH_MAX_CHARS: usize = 24;
+/// Safe display name: 1..=32 characters, no control characters or path separators.
+const DSH_AGENT_NAME_MAX_CHARS: usize = 32;
+
+/// A remote agent advertised by a `role=dsh` bridge (for example DSH itself and Codex). Each field
+/// is a bounded, validated token/safe text; the hub relays the validated shape unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct DshAgent {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) kind: String,
+    pub(crate) state: String,
+    pub(crate) path: String,
+}
+
 /// `/api/dsh` device entry; unlike `/api/devices` it also exposes the optional direct listener,
-/// the supervisor `agent` status and the host `host_capabilities` document (task-29 schema or
-/// null). `capabilities` remains the existing role-capability list (e.g. `["dsh"]`).
+/// the supervisor `agent` status, the host `host_capabilities` document (task-29 schema or null)
+/// and the validated `agents` list advertised over `register`. `capabilities` remains the existing
+/// role-capability list (e.g. `["dsh"]`). `agents` is always present (`[]` until reported).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DshDeviceSummary {
@@ -85,12 +106,25 @@ pub(crate) struct DshDeviceSummary {
     pub(crate) direct: Option<DshDirectSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) agent: Option<DshAgentStatus>,
+    pub(crate) agents: Vec<DshAgent>,
 }
 
 #[derive(Serialize)]
 pub(crate) struct DshDirectSummary {
     urls: Vec<String>,
     token: String,
+}
+
+/// `/api/agents` device entry: one online DSH bridge and the agents it currently advertises.
+/// `online` means the hub registry holds a live `role=dsh` connection for the device (offline
+/// devices are not listed at all); `agents` may be empty.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentDeviceSummary {
+    pub(crate) device_id: String,
+    pub(crate) name: String,
+    pub(crate) online: bool,
+    pub(crate) agents: Vec<DshAgent>,
 }
 
 pub(crate) async fn list_dsh(headers: HeaderMap, State(state): State<Arc<AppState>>) -> ApiResult {
@@ -101,10 +135,22 @@ pub(crate) async fn list_dsh(headers: HeaderMap, State(state): State<Arc<AppStat
     Ok(Json(json!({ "devices": devices })))
 }
 
-/// Handles a bridge's direct-listener advertisement. Only `role=dsh` connections owned by the
-/// current registry entry may update it; an explicitly null `direct` clears a previous advertisement
-/// (bridge started with direct disabled). Invalid advertisements are ignored and never logged with
-/// the token or raw payload.
+/// Lists every online DSH bridge with its advertised agents (same Bearer auth as `/api/dsh`).
+/// The set is derived from the same registry as `/api/dsh`; an online bridge without a valid
+/// `agents` report still appears with `agents: []`.
+pub(crate) async fn list_agents(headers: HeaderMap, State(state): State<Arc<AppState>>) -> ApiResult {
+    if !is_authorized(&state, bearer_token(&headers)) {
+        return Err(unauthorized());
+    }
+    let devices = agent_device_summaries(&state);
+    Ok(Json(json!({ "devices": devices })))
+}
+
+/// Handles a bridge's `register` message: the optional direct-listener advertisement and the
+/// optional `agents` list. Only `role=dsh` connections owned by the current registry entry may
+/// update either; the fields are independent (omitted → unchanged, `null` → cleared, `[]` → empty
+/// list). Invalid values are ignored as a whole (previous valid value kept) and never logged with
+/// the raw payload or direct token. Old bridges that only send `direct` keep their `agents` empty.
 pub(crate) fn handle_register(
     state: &AppState,
     device_id: &str,
@@ -113,25 +159,45 @@ pub(crate) fn handle_register(
     value: &Value,
 ) {
     if role != "dsh" {
-        println!("[agent] {device_id}/{role} register ignored: only dsh may advertise direct access");
+        println!(
+            "[agent] {device_id}/{role} register ignored: only dsh may advertise direct access or agents"
+        );
         return;
     }
-    let direct = match value.get("direct") {
-        Some(Value::Null) => None,
+    let direct_update = match value.get("direct") {
+        None => None,
+        Some(Value::Null) => Some(None),
         Some(raw) => match parse_dsh_direct(raw) {
-            Ok(direct) => Some(direct),
+            Ok(direct) => Some(Some(direct)),
             Err(reason) => {
                 println!(
                     "[agent] {device_id}/{role} ignoring invalid direct registration: {reason}"
                 );
-                return;
+                None
             }
         },
-        None => {
-            println!("[agent] {device_id}/{role} ignoring registration without direct field");
-            return;
-        }
     };
+    let agents_update = match value.get("agents") {
+        None => None,
+        Some(Value::Null) => Some(Vec::new()),
+        Some(raw) => match parse_dsh_agents(raw) {
+            Ok(agents) => Some(agents),
+            Err(reason) => {
+                println!(
+                    "[agent] {device_id}/{role} ignoring invalid agents registration: {reason}"
+                );
+                None
+            }
+        },
+    };
+    if direct_update.is_none() && agents_update.is_none() {
+        if value.get("direct").is_none() && value.get("agents").is_none() {
+            println!(
+                "[agent] {device_id}/{role} ignoring registration without direct or agents field"
+            );
+        }
+        return;
+    }
     let Ok(mut registry) = state.registry.lock() else {
         return;
     };
@@ -142,24 +208,112 @@ pub(crate) fn handle_register(
         println!("[agent] {device_id}/{role} ignoring register from stale connection");
         return;
     }
-    let registered = match direct {
-        Some(direct) => {
-            let summary = (direct.hosts.len(), direct.port);
-            entry.direct = Some(direct);
-            Some(summary)
-        }
-        None => {
-            entry.direct = None;
-            None
-        }
-    };
+    let mut direct_log = None;
+    if let Some(direct) = direct_update {
+        direct_log = Some(direct.as_ref().map(|direct| (direct.hosts.len(), direct.port)));
+        entry.direct = direct;
+    }
+    let mut agents_log = None;
+    if let Some(agents) = agents_update {
+        agents_log = Some(agents.len());
+        entry.agents = agents;
+    }
     drop(registry);
-    match registered {
-        Some((hosts, port)) => println!(
+    match direct_log {
+        Some(Some((hosts, port))) => println!(
             "[agent] {device_id} direct listener registered hosts={hosts} port={port}"
         ),
-        None => println!("[agent] {device_id} direct listener disabled"),
+        Some(None) => println!("[agent] {device_id} direct listener disabled"),
+        None => {}
     }
+    if let Some(count) = agents_log {
+        println!("[agent] {device_id} agents registered count={count}");
+    }
+}
+
+fn is_dsh_agent_token(text: &str, max_chars: usize) -> bool {
+    let count = text.chars().count();
+    count >= 1
+        && count <= max_chars
+        && text
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+}
+
+fn is_safe_agent_name(name: &str) -> bool {
+    let count = name.chars().count();
+    (1..=DSH_AGENT_NAME_MAX_CHARS).contains(&count)
+        && !name.chars().any(|c| c.is_control() || c == '/' || c == '\\')
+        && !name.trim().is_empty()
+}
+
+fn parse_dsh_agent(value: &Value) -> Result<DshAgent, &'static str> {
+    if !value.is_object() {
+        return Err("agents entries must be objects");
+    }
+    let Some(id) = value.get("id").and_then(Value::as_str) else {
+        return Err("agent id must be a string");
+    };
+    if !is_dsh_agent_token(id, DSH_AGENT_TOKEN_MAX_CHARS) {
+        return Err("agent id must be 1..16 characters of [a-z0-9_-]");
+    }
+    let Some(name) = value.get("name").and_then(Value::as_str) else {
+        return Err("agent name must be a string");
+    };
+    if !is_safe_agent_name(name) {
+        return Err("agent name must be 1..32 safe characters without control characters or path separators");
+    }
+    let Some(kind) = value.get("kind").and_then(Value::as_str) else {
+        return Err("agent kind must be a string");
+    };
+    if !is_dsh_agent_token(kind, DSH_AGENT_TOKEN_MAX_CHARS) {
+        return Err("agent kind must be 1..16 characters of [a-z0-9_-]");
+    }
+    let Some(state) = value.get("state").and_then(Value::as_str) else {
+        return Err("agent state must be a string");
+    };
+    if !is_dsh_agent_token(state, DSH_AGENT_TOKEN_MAX_CHARS) {
+        return Err("agent state must be 1..16 characters of [a-z0-9_-]");
+    }
+    let Some(path) = value.get("path").and_then(Value::as_str) else {
+        return Err("agent path must be a string");
+    };
+    if !path.is_empty() {
+        let Some(segment) = path.strip_suffix('/') else {
+            return Err("agent path must be empty or end with '/'");
+        };
+        if !is_dsh_agent_token(segment, DSH_AGENT_PATH_MAX_CHARS) {
+            return Err("agent path must be empty or 1..24 characters of [a-z0-9_-] followed by '/'");
+        }
+    }
+    Ok(DshAgent {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        kind: kind.to_owned(),
+        state: state.to_owned(),
+        path: path.to_owned(),
+    })
+}
+
+/// Validates a bridge's full `agents` array: at most 8 objects, each with the five known fields
+/// (unknown fields are ignored) and unique `id` values. A single invalid entry rejects the whole
+/// array so the hub keeps the previous valid list (or its empty default).
+pub(crate) fn parse_dsh_agents(value: &Value) -> Result<Vec<DshAgent>, &'static str> {
+    let Some(raw_agents) = value.as_array() else {
+        return Err("agents must be an array");
+    };
+    if raw_agents.len() > MAX_DSH_AGENTS {
+        return Err("agents must contain at most 8 entries");
+    }
+    let mut agents: Vec<DshAgent> = Vec::with_capacity(raw_agents.len());
+    for raw_agent in raw_agents {
+        let agent = parse_dsh_agent(raw_agent)?;
+        if agents.iter().any(|existing| existing.id == agent.id) {
+            return Err("agents must have unique ids");
+        }
+        agents.push(agent);
+    }
+    Ok(agents)
 }
 
 fn parse_dsh_direct(value: &Value) -> Result<DshDirect, &'static str> {
@@ -349,7 +503,30 @@ fn dsh_device_summaries(state: &AppState) -> Vec<DshDeviceSummary> {
                 host_capabilities: entry.host_capabilities.clone(),
                 direct: entry.direct.as_ref().map(dsh_direct_summary),
                 agent: entry.agent.clone(),
+                agents: entry.agents.clone(),
             }
+        })
+        .collect();
+    devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    devices
+}
+
+/// Builds the `/api/agents` listing from the same registry as `/api/dsh`: every device with a live
+/// `role=dsh` connection, sorted by device id. `agents` is empty when the bridge has not reported
+/// any (old bridge or invalid report).
+fn agent_device_summaries(state: &AppState) -> Vec<AgentDeviceSummary> {
+    let Ok(registry) = state.registry.lock() else {
+        return Vec::new();
+    };
+    let mut devices: Vec<AgentDeviceSummary> = registry
+        .devices
+        .iter()
+        .filter(|(_, entry)| entry.roles.contains_key("dsh"))
+        .map(|(device_id, entry)| AgentDeviceSummary {
+            device_id: device_id.clone(),
+            name: entry.name.clone(),
+            online: true,
+            agents: entry.agents.clone(),
         })
         .collect();
     devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));
@@ -416,7 +593,7 @@ pub(crate) async fn dsh_proxy(
     proxy_dsh(state, device_id, uri, method, headers, query, body).await
 }
 
-fn dsh_subpath(uri: &axum::http::Uri, device_id: &str) -> String {
+pub(crate) fn dsh_subpath(uri: &axum::http::Uri, device_id: &str) -> String {
     let prefix = format!("/dsh/{device_id}");
     let path = uri.path();
     let rest = path.strip_prefix(&prefix).unwrap_or("/");

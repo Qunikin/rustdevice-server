@@ -52,7 +52,8 @@ All `/api/*` calls use `Authorization: Bearer <token>` when a token is configure
 | --- | --- |
 | `GET /health` | Public liveness response (never exposes direct listeners or tokens) |
 | `GET /api/devices` | Registered devices, roles and capabilities (never includes `direct` or tokens) |
-| `GET /api/dsh` | Devices that have registered a DSH bridge; each entry may include `direct: {urls, token}` |
+| `GET /api/dsh` | Devices that have registered a DSH bridge; each entry may include `direct: {urls, token}`, `agent` and `host_capabilities`, and always includes `agents: [...]` (empty until reported) |
+| `GET /api/agents` | Online DSH bridges with their advertised `agents` list (`{devices:[{deviceId,name,online,agents}]}`); same Bearer auth as `/api/dsh` |
 | `GET /api/delegated` | Active delegated-control sessions tracked by the hub; optional `?fromDevice=<id>` filter for coordinator reconnect restoration |
 | `POST /api/control` | Signal a target device to control a peer |
 | `WS /ws/agent` | Device agent registration and control-request delivery |
@@ -90,6 +91,69 @@ every hub WebSocket open/reconnect):
 - `GET /api/dsh` (Bearer auth) adds `direct: {"urls":["http://host:port",...],"token":"..."}` to the
   device entry, bracketing raw IPv6 hosts. This is the only place the direct token is exposed;
   `/api/devices` and `/health` remain unchanged.
+
+#### Multi-agent advertisement (`agents`, 0.5.3)
+
+A `role=dsh` bridge may also advertise the agents it hosts. `agents` is optional and independent of
+`direct` in the same `register` message (either field may be omitted; a bridge may send both):
+
+```json
+{
+  "type": "register",
+  "direct": {"hosts": ["192.168.1.20"], "port": 21123, "token": "<16..256 chars>"},
+  "agents": [
+    {"id": "dsh", "name": "DeepSeek Harness", "kind": "dsh", "state": "managed", "path": ""},
+    {"id": "codex", "name": "Codex", "kind": "codex", "state": "available", "path": "codex/"}
+  ]
+}
+```
+
+- `agents` is an array of **at most 8** objects. Every entry must have `id`, `name`, `kind`, `state`
+  and `path`; unknown fields inside an entry are ignored. `id`, `kind` and `state` are
+  `[a-z0-9_-]{1,16}` tokens (for example `managed`/`external`/`offline` or
+  `available`/`unavailable`); `name` is safe display text of 1–32 characters with no control
+  characters, `/` or `\` (and not blank); `path` is either `""` or a route prefix
+  `[a-z0-9_-]{1,24}/` (e.g. `"codex/"`). `id` values must be unique within the list.
+- **All-or-nothing**: a non-array, more than 8 entries, or any invalid entry rejects the entire
+  `agents` update and the hub keeps the previous valid list (or its empty default). Rejections are
+  logged with a fixed reason and never the raw payload; the direct token is never logged either.
+- `agents` omitted (old bridge) leaves the list unchanged; `"agents": null` or `[]` clears it. The
+  current `role=dsh` connection is the only one allowed to update it (same ownership check as
+  `direct`); replacing the DSH connection or disconnecting clears `agents` along with `direct`,
+  `agent` and `host_capabilities`.
+- `GET /api/dsh` entries always include `agents` in bridge report order (each item has exactly the
+  validated `id,name,kind,state,path`); devices with no report expose `"agents": []`. Existing
+  fields (`roles`, `capabilities`, `host_capabilities`, optional `direct`/`agent`) are unchanged;
+  `/api/devices` and `/health` do not expose `agents`.
+- `GET /api/agents` (same Bearer auth as `/api/dsh`; `401 {"error":"unauthorized"}` otherwise) lists
+  the online DSH bridges from the same registry snapshot:
+
+  ```json
+  {
+    "devices": [
+      {
+        "deviceId": "host-id",
+        "name": "Host",
+        "online": true,
+        "agents": [
+          {"id": "dsh", "name": "DeepSeek Harness", "kind": "dsh", "state": "managed", "path": ""},
+          {"id": "codex", "name": "Codex", "kind": "codex", "state": "available", "path": "codex/"}
+        ]
+      }
+    ]
+  }
+  ```
+
+  Every online DSH bridge is listed (sorted by `deviceId`), even when its `agents` is `[]`;
+  `online` means the hub registry currently holds a `role=dsh` connection for the device. Devices
+  with no live DSH bridge are not listed at all (the hub keeps no offline agent history), and
+  client-only devices are omitted.
+- The existing wildcard relay `GET /dsh/<device-id>/*path` forwards agent-prefixed subpaths
+  unchanged: `/dsh/<id>/codex/...` reaches the bridge as `/codex/...`, while legacy
+  `/dsh/<id>/...` keeps working as before. The hub strips the hub `token` query and validates the
+  path exactly as for DSH; routing inside the bridge (for example `/codex/` to a Codex page) is the
+  bridge's responsibility, and the hub does not proxy agents over a bridge's direct listener.
+  `GET /api/agents` and the `/dsh/...` relay share the hub token as their credential.
 
 ### Delegated control
 
@@ -197,6 +261,18 @@ http://<hub>:21122/dsh/<device-id>/?token=<hub-token>
   `debug/tmp/r91_hub_caps_report.md`). `managed` is a read-only snapshot of the host-side
   supervisor state; the client never treats `engine=not_integrated` as selectable, so 0.5.1
   keeps `Sunshine连接` disabled and the embedded engine lands in 0.5.2.
+- **0.5.3 — multi-agent advertisement and Xvfb host capabilities**: `register` accepts an optional
+  `agents` array (validated/cleared as described above); `GET /api/dsh` always exposes `agents`
+  (bridge order, `[]` when unreported) and `GET /api/agents` lists online DSH bridges with
+  `{deviceId,name,online,agents}`; `/dsh/<id>/codex/...` is forwarded unchanged to the current
+  bridge, so legacy `/dsh/<id>/...` traffic keeps working. Old bridges that never send `agents`
+  stay compatible (`agents: []`, same 0.5.2 behavior). `host_capabilities.virtual_display` now
+  also accepts the `xvfb` backend plus optional runtime keys (`running`, `display`, `width`,
+  `height`, `sunshine_running`, `sunshine_ports`) alongside the four required keys; unknown keys
+  or bad types/ranges still reject the whole document (previous value kept). Hub unit tests 22/22
+  (11 existing + 11 new); loopback smoke 37 checks (`debug/tmp/r93_d2_smoke.mjs`); evidence
+  `debug/tmp/r93_agent_bridge_server.md`. No live 18646/21122 restart was performed for this
+  change; the rebuilt binary is `rustdevice-server/target/release/rustdevice-agent-server`.
 - **Security boundary (0.5.0)**: the hub validates shape, size, schema and common secret patterns
   for `lastError`/`version`/`hostCapabilities` (0.5.0 closes the 0.4.3 P2-5 schema-whitelist gap),
   but redaction remains heuristic (short bare tokens may not be caught; `/api/dsh` is Bearer
@@ -220,6 +296,9 @@ carried DSH stream traffic. Browser requests showed no errors after the manifest
 - Browser UI actions that rely on DSH's OAuth callback/origin (external account login) may need
   additional allowed authorities on the DSH host; the default local/chat UI works through the relay.
 - The hub token is shared by agents and the browser relay entry. Rotate it like a server credential.
+- Multi-agent support is bridge-side: the hub validates/exposes `agents` and forwards agent-prefixed
+  subpaths (e.g. `/dsh/<id>/codex/...` → `/codex/...`), but the bridge owns the actual Codex page and
+  routing. A pre-0.5.3 bridge reports no agents and keeps serving only the DSH web UI.
 - 0.5.0 known residual: a narrow `ws_sessions` open-vs-replace race can still leave a stale relay
   WebSocket if a controller session is inserted after the new DSH connection's cleanup (P2-1);
   `lastError`/capability redaction is word/list-based rather than semantic; legacy manual bridge
@@ -239,6 +318,16 @@ notifications, `/api/delegated` (including the `fromDevice` filter), target-disc
 relay, run the bridge's `scripts/relay-smoke.mjs` (or load the URL in a browser) as described in its
 README.
 
+For the 0.5.3 agent listing and relay forwarding, run the loopback smoke from the workspace root:
+
+```bash
+node debug/tmp/r93_d2_smoke.mjs
+```
+
+It spawns its own hub on a free loopback port (never the live 21122/18646), registers a fake
+`role=dsh` bridge with agents, checks `/api/agents`, `/api/dsh` agents, invalid/cleared lists, auth,
+`/dsh/<id>/codex/...` and legacy `/dsh/<id>/...` relay paths (37 checks).
+
 ## Status
 
 This project implements presence, delegated-control signalling with in-memory session tracking, and
@@ -246,8 +335,11 @@ the DSH web relay. 0.4.3 added DSH `agent_status` plus `agent`/`host_capabilitie
 0.5.0 (`b4cd3fa`) adds strict schema-1 validation/sanitization, `version` whitelist (`0.5.0-agent`),
 relay-WebSocket cleanup on DSH connection replacement, and `/@` path rejection; 0.5.1 adds optional
 `sunshine.managed`/`engine`/`whitelisted` (legacy five-key payloads still accepted; 8-field and
-malformed-optional cases verified live); the managed `agent-host.mjs` supervisor lives in
-`rustdevice-dsh-bridge` 0.4.0 (`0.5.0-agent`). Remaining work:
+malformed-optional cases verified live); 0.5.3 adds multi-agent advertisement (`agents` on
+`register`, `/api/dsh` and the new `GET /api/agents`), `/dsh/<id>/codex/...` relay paths and the
+Xvfb `virtual_display` capability extension (hub unit tests 22/22, loopback smoke 37 checks); the
+managed `agent-host.mjs` supervisor lives in `rustdevice-dsh-bridge` 0.4.0 (`0.5.0-agent`).
+Remaining work:
 
 - delegated sessions are in memory only: a hub restart drops them and relies on the target agent
   re-reporting active sessions after reconnect;
