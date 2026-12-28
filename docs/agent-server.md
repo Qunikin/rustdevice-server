@@ -9,14 +9,14 @@ and toolchain, while still running as its own process alongside hbbs/hbbr.
 The hub implements the DSH and delegated-control work described in the RustDevice requirements:
 
 - devices keep an outbound WebSocket to the hub and register as a `client` (the RustDevice app) or
-  a `dsh` bridge (the companion `rustdevice-dsh-bridge` project that owns the local DeepSeek
+  a `dsh` bridge (the companion `rustdevice-agent-bridge` project that owns the local DeepSeek
   Harness connection);
 - the current device can ask the hub to tell another device to control a chosen peer. The target
   device, not the current device, starts the RustDesk connection. The same path is used to let a
   target device control the current device (the current device shares itself outward);
 - the hub records which devices have registered a DSH bridge and relays their local DeepSeek Harness
   web UI under `/dsh/<device-id>/` (HTTP + the `/api/remote.mux` WebSocket). The companion bridge
-  project is [`rustdevice-dsh-bridge`](../../rustdevice-dsh-bridge).
+  project is [`rustdevice-agent-bridge`](../../rustdevice-agent-bridge).
 
 ## Build and run
 
@@ -54,6 +54,7 @@ All `/api/*` calls use `Authorization: Bearer <token>` when a token is configure
 | `GET /api/devices` | Registered devices, roles and capabilities (never includes `direct` or tokens) |
 | `GET /api/dsh` | Devices that have registered a DSH bridge; each entry may include `direct: {urls, token}`, `agent` and `host_capabilities`, and always includes `agents: [...]` (empty until reported) |
 | `GET /api/agents` | Online DSH bridges with their advertised `agents` list (`{devices:[{deviceId,name,online,agents}]}`); same Bearer auth as `/api/dsh` |
+| `GET /api/tailnet` | Host tailnet enrollment for embedded clients (`{schema,controlUrl,hostTailnetIp,enrollment:{authKey},updatedAt}`); reads the host registry written by `rustdevice --tailnet`; `404 tailnet_unavailable` when absent; same Bearer auth |
 | `GET /api/delegated` | Active delegated-control sessions tracked by the hub; optional `?fromDevice=<id>` filter for coordinator reconnect restoration |
 | `POST /api/control` | Signal a target device to control a peer |
 | `WS /ws/agent` | Device agent registration and control-request delivery |
@@ -76,7 +77,7 @@ After the upgrade the hub sends `hello_ack`:
 A device may keep one connection per role. A newer connection for the same device and role
 replaces the older one.
 
-A `role=dsh` agent may advertise an optional direct listener (`rustdevice-dsh-bridge` does this on
+A `role=dsh` agent may advertise an optional direct listener (`rustdevice-agent-bridge` does this on
 every hub WebSocket open/reconnect):
 
 ```json
@@ -155,6 +156,34 @@ A `role=dsh` bridge may also advertise the agents it hosts. `agents` is optional
   bridge's responsibility, and the hub does not proxy agents over a bridge's direct listener.
   `GET /api/agents` and the `/dsh/...` relay share the hub token as their credential.
 
+### Tailnet enrollment
+
+`GET /api/tailnet` (Bearer auth, same token as `/api/dsh`; `401{"error":"unauthorized"}` otherwise) returns the
+host tailnet registry written by `rustdevice --tailnet start` so a RustDevice client can join the tailnet with its
+embedded `tailscaled` (userspace + SOCKS5) and route RustDesk through it.
+
+```json
+{
+  "schema": 1,
+  "controlUrl": "http://10.222.137.205:8080",
+  "hostTailnetIp": "100.64.0.1",
+  "enrollment": {"authKey": "hskey-auth-..."},
+  "updatedAt": "2026-12-28T07:15:41Z"
+}
+```
+
+- State file: `RUSTDEVICE_TAILNET_STATE` (default `../debug/runtime/ts/tailnet.json` relative to the hub cwd),
+  written 0600 by `rustdevice --tailnet` (`{"schema":1,"control_url","host_tailnet_ip","host_id",
+  "enrollment":{"authkey_file"},"served_ports","updated_at"}`). The file holds **no key text**: `authkey_file`
+  (absolute, or relative to the state file directory; `..` and symlinks rejected) is read on each request.
+- The file is read per request (no caching); missing / unreadable / malformed / oversized (>64 KiB) state yields a
+  fixed `404 {"error":"tailnet_unavailable"}` that never leaks the path or contents. A missing or invalid key file
+  still returns `200` with `"enrollment":{"authKey":null}`. Preauth keys are accepted with either the Headscale
+  `hskey-auth-` or the legacy `tskey-auth-` prefix (`[A-Za-z0-9_-]`, at most 256 bytes trimmed).
+- Only `hostTailnetIp`, `controlUrl`, `enrollment.authKey`, `updatedAt` and `schema` are returned; internal state
+  (`served_ports`, `host_id`, file paths, key path) is never exposed, and neither the hub log nor `/health` prints
+  key material. On `rustdevice --tailnet stop` the registry is removed and this endpoint answers 404.
+
 ### Delegated control
 
 The current device (the coordinator) calls:
@@ -202,7 +231,7 @@ remote device, uses this path in the RustDevice client.
 
 ### DSH presence and web relay
 
-A DSH bridge connects with `role=dsh` (see `rustdevice-dsh-bridge`, which owns the local DSH process
+A DSH bridge connects with `role=dsh` (see `rustdevice-agent-bridge`, which owns the local DSH process
 or attaches to one using its launch URL). Its device appears in `GET /api/dsh`.
 
 The hub relays the bridge's local DSH UI:
@@ -277,9 +306,9 @@ http://<hub>:21122/dsh/<device-id>/?token=<hub-token>
   for `lastError`/`version`/`hostCapabilities` (0.5.0 closes the 0.4.3 P2-5 schema-whitelist gap),
   but redaction remains heuristic (short bare tokens may not be caught; `/api/dsh` is Bearer
   protected, defense in depth; a trusted bridge is still required). The agent host (`agent-host.mjs`
-  in `rustdevice-dsh-bridge`) passes the hub token and DSH launch URL only over stdin, removes
+  in `rustdevice-agent-bridge`) passes the hub token and DSH launch URL only over stdin, removes
   token-bearing variables from child environments (P1-1 fixed) and writes 0600 config/state files.
-  See `rustdevice-dsh-bridge/README.md` "Managed agent host", `design/11-0.4.3-update-record.md`
+  See `rustdevice-agent-bridge/README.md` "Managed agent host", `design/11-0.4.3-update-record.md`
   and `design/12-0.5.0-update-record.md`.
 - `POST /api/control` remains a separate API for the delegated RustDesk control signal.
 
@@ -338,7 +367,7 @@ relay-WebSocket cleanup on DSH connection replacement, and `/@` path rejection; 
 malformed-optional cases verified live); 0.5.3 adds multi-agent advertisement (`agents` on
 `register`, `/api/dsh` and the new `GET /api/agents`), `/dsh/<id>/codex/...` relay paths and the
 Xvfb `virtual_display` capability extension (hub unit tests 22/22, loopback smoke 37 checks); the
-managed `agent-host.mjs` supervisor lives in `rustdevice-dsh-bridge` 0.4.0 (`0.5.0-agent`).
+managed `agent-host.mjs` supervisor lives in `rustdevice-agent-bridge` 0.4.0 (`0.5.0-agent`).
 Remaining work:
 
 - delegated sessions are in memory only: a hub restart drops them and relies on the target agent
