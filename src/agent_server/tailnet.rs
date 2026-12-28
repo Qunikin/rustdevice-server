@@ -29,7 +29,9 @@ const MAX_TAILNET_STATE_BYTES: usize = 64 * 1024;
 // The authkey itself is at most 256 bytes; allow surrounding whitespace/newline in the file.
 const MAX_TAILNET_AUTHKEY_FILE_BYTES: usize = 1024;
 const MAX_AUTHKEY_BYTES: usize = 256;
-const AUTHKEY_PREFIX: &str = "tskey-auth-";
+// Headscale 0.29.9 preauth keys are `hskey-auth-<12>-<64>`; legacy/Tailscale keys are
+// `tskey-auth-...`. Both are accepted; anything else is treated as unavailable.
+const AUTHKEY_PREFIXES: [&str; 2] = ["hskey-auth-", "tskey-auth-"];
 const MAX_CONTROL_URL_CHARS: usize = 512;
 const MAX_UPDATED_AT_CHARS: usize = 128;
 
@@ -189,10 +191,11 @@ fn is_safe_updated_at(text: &str) -> bool {
 
 fn validate_authkey(key: &str) -> bool {
     let bytes = key.as_bytes();
-    bytes.len() > AUTHKEY_PREFIX.len()
-        && bytes.len() <= MAX_AUTHKEY_BYTES
-        && key.starts_with(AUTHKEY_PREFIX)
+    bytes.len() <= MAX_AUTHKEY_BYTES
         && bytes
             .iter()
             .all(|&byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        && AUTHKEY_PREFIXES
+            .iter()
+            .any(|prefix| bytes.len() > prefix.len() && key.starts_with(prefix))
 }

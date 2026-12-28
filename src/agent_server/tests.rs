@@ -1612,6 +1612,64 @@ fn tailnet_authkey_validation_and_missing_key_returns_null() {
 }
 
 #[test]
+fn tailnet_authkey_accepts_headscale_hskey_and_legacy_tskey_and_rejects_other_prefixes() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state_path = temp.path().join("tailnet.json");
+    let key_path = temp.path().join("authkey-tablet.txt");
+    let check_key = |key: &str, expected: Option<&str>| {
+        std::fs::write(&key_path, format!("{key}\n")).expect("write authkey");
+        write_state_enrollment(
+            &state_path,
+            Some(json!({"authkey_file": "authkey-tablet.txt"})),
+        );
+        let actual = tailnet_auth_key(&state_path);
+        match expected {
+            Some(expected) => assert_eq!(actual, json!(expected), "key should be accepted: {key}"),
+            None => assert_eq!(actual, Value::Null, "key should be rejected: {key}"),
+        }
+    };
+
+    // Headscale 0.29.9 preauth key shape: `hskey-auth-<12>-<64>` (88 characters); this is what
+    // `debug/runtime/ts/authkey-tablet.txt` contains in the real deployment.
+    let hskey = format!("hskey-auth-0123456789ab-{}", "A".repeat(64));
+    assert_eq!(hskey.len(), 88);
+    check_key(&hskey, Some(hskey.as_str()));
+    // Surrounding whitespace/newline is trimmed; legacy `tskey-auth-` keys stay accepted.
+    check_key(
+        "  hskey-auth-abc123_XYZ-9 \n",
+        Some("hskey-auth-abc123_XYZ-9"),
+    );
+    check_key(
+        "tskey-auth-legacy_key-1",
+        Some("tskey-auth-legacy_key-1"),
+    );
+
+    // Anything else is rejected, including near-miss prefixes and malformed key bodies.
+    for rejected in [
+        "foo-auth-abc123",
+        "hskey-auth-",
+        "tskey-auth-",
+        "hskey-authx-abc123",
+        "auth-hskey-abc123",
+        "hskey-auth-bad key",
+        "hskey-auth-bad!",
+        "hskey-auth-密钥",
+        "Hskey-auth-uppercase",
+        "hskey-auth-abc\ndef",
+    ] {
+        check_key(rejected, None);
+    }
+
+    // The 256-byte limit applies to both prefixes.
+    let hskey_max = format!("hskey-auth-{}", "a".repeat(245));
+    let hskey_over = format!("hskey-auth-{}", "a".repeat(246));
+    assert_eq!(hskey_max.len(), 256);
+    assert_eq!(hskey_over.len(), 257);
+    check_key(&hskey_max, Some(hskey_max.as_str()));
+    check_key(&hskey_over, None);
+}
+
+#[test]
 fn tailnet_state_path_defaults_and_env_override() {
     assert_eq!(
         DEFAULT_TAILNET_STATE_PATH,
