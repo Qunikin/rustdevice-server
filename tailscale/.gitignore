@@ -1,0 +1,3 @@
+# Fetched binaries/APK and runtime state/secrets are never committed.
+bin/
+runtime/

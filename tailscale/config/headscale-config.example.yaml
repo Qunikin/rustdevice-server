@@ -1,0 +1,60 @@
+# Headscale config template for the RustDevice 0.5.3-F tailnet component.
+#
+# Rendered by tailscale/scripts/setup.sh into <tailscale>/runtime/headscale-config.yaml:
+#   __HOST_IP__      LAN IPv4 of this server, reachable by the tablet/other clients (e.g. 10.222.137.205)
+#   __RUNTIME_DIR__  <rustdevice-server>/tailscale/runtime (absolute path; 0700, holds 0600 secrets)
+#
+# Scope: Headscale control server on plain HTTP over the LAN. No TLS, no MagicDNS, DERP not
+# validated (see docs/tailscale.md). Secrets are generated on first start in __RUNTIME_DIR__:
+# noise_private.key, derp_server_private.key, db.sqlite.
+server_url: http://__HOST_IP__:8080
+listen_addr: 0.0.0.0:8080
+metrics_listen_addr: 127.0.0.1:9091
+unix_socket: __RUNTIME_DIR__/headscale.sock
+unix_socket_permission: "0700"
+noise:
+  private_key_path: __RUNTIME_DIR__/noise_private.key
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+  allocation_strategy: sequential
+# Headscale 0.29.x refuses to start with an empty DERP map ("initial DERPMap is empty").
+# The embedded DERP region below satisfies that requirement and gives clients STUN on 3478.
+# WARNING: because server_url/listen are plain HTTP, the embedded DERP endpoint has no TLS and
+# clients cannot use it as a relay ("tls: first record does not look like a TLS handshake").
+# LAN/direct connections do not need DERP. For real DERP relay, terminate TLS (domain+cert) or
+# point derp.urls at a TLS DERP map. Not validated in 0.5.3-F.
+derp:
+  server:
+    enabled: true
+    region_id: 999
+    region_code: local
+    region_name: Local Embedded DERP
+    stun_listen_addr: 0.0.0.0:3478
+    private_key_path: __RUNTIME_DIR__/derp_server_private.key
+    automatically_add_embedded_derp_region: true
+  urls: []
+  paths: []
+  auto_update_enabled: false
+  update_frequency: 24h
+database:
+  type: sqlite
+  sqlite:
+    path: __RUNTIME_DIR__/db.sqlite
+    write_ahead_log: true
+# MagicDNS is off so joining the tailnet does not change the tablet's/host's DNS configuration;
+# 0.5.3-F addresses tailnet nodes by 100.64.0.0/10 IP (see docs/tailscale.md).
+dns:
+  magic_dns: false
+  override_local_dns: false
+  base_domain: tailnet.local
+  nameservers:
+    global: []
+  search_domains: []
+  extra_records: []
+log:
+  level: info
+  format: text
+  output: stdout
+policy:
+  mode: database
