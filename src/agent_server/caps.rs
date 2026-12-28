@@ -8,7 +8,13 @@ use serde_json::Value;
 
 pub(crate) const MAX_CAPABILITIES_BYTES: usize = 16 * 1024;
 const CAPABILITY_OS: [&str; 4] = ["linux", "windows", "macos", "android"];
-const CAPABILITY_BACKENDS: [&str; 4] = ["windows-idd", "gnome-portal", "none", "xvfb"];
+const CAPABILITY_BACKENDS: [&str; 5] = [
+    "windows-idd",
+    "gnome-portal",
+    "none",
+    "xvfb",
+    "gnome-mutter",
+];
 const SUNSHINE_REASONS: [&str; 5] = [
     "sunshine_not_installed",
     "sunshine_not_enabled",
@@ -229,7 +235,7 @@ pub(crate) fn parse_host_capabilities(value: &Value) -> Result<Value, &'static s
     // 0.5.3: the four original keys stay required; a bounded set of optional runtime fields
     // (used by the Linux Xvfb virtual-display backend) is accepted when well-formed, while
     // unknown keys and bad types/ranges still reject the whole document.
-    const VIRTUAL_DISPLAY_KEYS: [&str; 10] = [
+    const VIRTUAL_DISPLAY_KEYS: [&str; 16] = [
         "available",
         "backend",
         "installed",
@@ -240,6 +246,13 @@ pub(crate) fn parse_host_capabilities(value: &Value) -> Result<Value, &'static s
         "height",
         "sunshine_running",
         "sunshine_ports",
+        // 0.5.5 GNOME/Mutter extended display (real virtual monitor `Meta-0`).
+        "mode",
+        "connector",
+        "scale",
+        "logical_width",
+        "logical_height",
+        "controller_fit",
     ];
     let has_required = ["available", "backend", "installed", "reason"]
         .iter()
@@ -311,6 +324,56 @@ pub(crate) fn parse_host_capabilities(value: &Value) -> Result<Value, &'static s
             return Err(
                 "host capabilities virtual_display.sunshine_ports must be up to 8 TCP/UDP port numbers",
             );
+        }
+    }
+    // 0.5.5: GNOME/Mutter extended display fields (optional; absent on xvfb/legacy).
+    if let Some(value) = virtual_display.get("mode") {
+        if value.as_str() != Some("extended") {
+            return Err("host capabilities virtual_display.mode must be \"extended\"");
+        }
+    }
+    if let Some(value) = virtual_display.get("connector") {
+        let valid = value
+            .as_str()
+            .map(|text| {
+                !text.is_empty()
+                    && text.chars().count() <= 32
+                    && text
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            })
+            .unwrap_or(false);
+        if !valid {
+            return Err(
+                "host capabilities virtual_display.connector must be a short connector identifier",
+            );
+        }
+    }
+    if let Some(value) = virtual_display.get("scale") {
+        let valid = value
+            .as_f64()
+            .map(|n| n.is_finite() && (0.5..=8.0).contains(&n))
+            .unwrap_or(false);
+        if !valid {
+            return Err("host capabilities virtual_display.scale must be a number in 0.5..=8.0");
+        }
+    }
+    for key in ["logical_width", "logical_height"] {
+        if let Some(value) = virtual_display.get(key) {
+            let valid = value
+                .as_u64()
+                .map(|n| (1..=16384).contains(&n))
+                .unwrap_or(false);
+            if !valid {
+                return Err(
+                    "host capabilities virtual_display.logical_width/logical_height must be integers in 1..=16384",
+                );
+            }
+        }
+    }
+    if let Some(value) = virtual_display.get("controller_fit") {
+        if !value.is_boolean() {
+            return Err("host capabilities virtual_display.controller_fit must be a boolean");
         }
     }
     Ok(value.clone())

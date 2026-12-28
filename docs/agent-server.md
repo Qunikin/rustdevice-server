@@ -302,6 +302,20 @@ http://<hub>:21122/dsh/<device-id>/?token=<hub-token>
   (11 existing + 11 new); loopback smoke 37 checks (`debug/tmp/r93_d2_smoke.mjs`); evidence
   `debug/tmp/r93_agent_bridge_server.md`. No live 18646/21122 restart was performed for this
   change; the rebuilt binary is `rustdevice-server/target/release/rustdevice-agent-server`.
+- **0.5.5 — GNOME/Mutter extended display host capabilities**: `host_capabilities.virtual_display`
+  additionally accepts the `gnome-mutter` backend and the optional extended-display keys `mode`
+  (only `"extended"`), `connector` (connector identifier, e.g. `Meta-0`), `scale` (finite,
+  0.5–8.0), `logical_width`/`logical_height` (1–16384) and `controller_fit` (bool), alongside the
+  0.5.3 runtime keys. The running shape is `{backend:"gnome-mutter", available:true,
+  installed:true, reason:null, running:true, mode:"extended", connector:"Meta-0", width:3200,
+  height:2136, scale:2.0, logical_width:1600, logical_height:1068, controller_fit:true,
+  sunshine_running, sunshine_ports}`; the idle shape keeps `available`/`installed`/`mode`/
+  `controller_fit` without `connector` or dimensions. Xvfb and legacy payloads are unchanged,
+  and unknown keys/backends or bad types/ranges still reject the whole document (previous value
+  kept). On the host, a running extended display (helper state file
+  `extended-display.json` + live helper pid) wins over the Xvfb runtime; otherwise Xvfb is
+  reported as before; without either, a GNOME host that advertises the portal VIRTUAL source
+  bit reports `gnome-mutter` available/idle.
 - **Security boundary (0.5.0)**: the hub validates shape, size, schema and common secret patterns
   for `lastError`/`version`/`hostCapabilities` (0.5.0 closes the 0.4.3 P2-5 schema-whitelist gap),
   but redaction remains heuristic (short bare tokens may not be caught; `/api/dsh` is Bearer

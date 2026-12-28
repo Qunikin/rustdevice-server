@@ -242,6 +242,38 @@ fn capabilities_accept_valid_documents_and_reject_non_objects_or_oversize() {
         "sunshine_ports": []
     });
     assert!(parse_host_capabilities(&xvfb_stopped).is_ok());
+    // 0.5.5: GNOME/Mutter extended display (real virtual monitor Meta-0), running
+    // and idle shapes both carry the additive extended keys.
+    let mut extended = valid_capabilities();
+    extended["virtual_display"] = json!({
+        "backend": "gnome-mutter",
+        "available": true,
+        "installed": true,
+        "reason": null,
+        "running": true,
+        "mode": "extended",
+        "connector": "Meta-0",
+        "width": 3200,
+        "height": 2136,
+        "scale": 2.0,
+        "logical_width": 1600,
+        "logical_height": 1068,
+        "controller_fit": true,
+        "sunshine_running": true,
+        "sunshine_ports": [47984, 47989, 47990, 48010]
+    });
+    assert!(parse_host_capabilities(&extended).is_ok());
+    let mut extended_idle = valid_capabilities();
+    extended_idle["virtual_display"] = json!({
+        "backend": "gnome-mutter",
+        "available": true,
+        "installed": true,
+        "reason": null,
+        "running": false,
+        "mode": "extended",
+        "controller_fit": true
+    });
+    assert!(parse_host_capabilities(&extended_idle).is_ok());
     assert!(parse_host_capabilities(&json!(null)).is_err());
     assert!(parse_host_capabilities(&json!(["dsh"])).is_err());
     assert!(parse_host_capabilities(&json!("dsh")).is_err());
@@ -353,6 +385,30 @@ fn capabilities_reject_unknown_keys_bad_types_enums_and_ranges() {
     let mut bad_vd_missing = valid_capabilities();
     bad_vd_missing["virtual_display"] = json!({"backend": "xvfb", "available": true, "installed": true});
     cases.push(("vd missing reason", bad_vd_missing));
+    let mut bad_vd_mode = valid_capabilities();
+    bad_vd_mode["virtual_display"]["mode"] = json!("mirror");
+    cases.push(("bad vd mode", bad_vd_mode));
+    let mut bad_vd_connector = valid_capabilities();
+    bad_vd_connector["virtual_display"]["connector"] = json!("Meta 0;rm");
+    cases.push(("bad vd connector", bad_vd_connector));
+    let mut bad_vd_connector_long = valid_capabilities();
+    bad_vd_connector_long["virtual_display"]["connector"] = json!("M".repeat(33));
+    cases.push(("overlong vd connector", bad_vd_connector_long));
+    let mut bad_vd_scale = valid_capabilities();
+    bad_vd_scale["virtual_display"]["scale"] = json!(0.1);
+    cases.push(("small vd scale", bad_vd_scale));
+    let mut bad_vd_scale_type = valid_capabilities();
+    bad_vd_scale_type["virtual_display"]["scale"] = json!("2.0");
+    cases.push(("string vd scale", bad_vd_scale_type));
+    let mut bad_vd_logical = valid_capabilities();
+    bad_vd_logical["virtual_display"]["logical_width"] = json!(0);
+    cases.push(("zero vd logical_width", bad_vd_logical));
+    let mut bad_vd_logical_height = valid_capabilities();
+    bad_vd_logical_height["virtual_display"]["logical_height"] = json!(20000);
+    cases.push(("overlarge vd logical_height", bad_vd_logical_height));
+    let mut bad_vd_fit = valid_capabilities();
+    bad_vd_fit["virtual_display"]["controller_fit"] = json!("true");
+    cases.push(("non-bool vd controller_fit", bad_vd_fit));
     for (label, value) in cases {
         assert!(parse_host_capabilities(&value).is_err(), "{label} should be rejected");
     }
