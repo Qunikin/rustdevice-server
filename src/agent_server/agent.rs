@@ -358,9 +358,12 @@ pub(crate) async fn send_host_action(
     if device_id.is_empty() {
         return Err(bad_request("deviceId is required"));
     }
-    if !matches!(action, "screen-off" | "screen-on" | "mute" | "unmute") {
+    if !matches!(
+        action,
+        "screen-off" | "screen-on" | "mute" | "unmute" | "sunshine-pair"
+    ) {
         return Err(bad_request(
-            "action must be screen-off, screen-on, mute or unmute",
+            "action must be screen-off, screen-on, mute, unmute or sunshine-pair",
         ));
     }
     let payload = json!({ "type": "host_action", "action": action }).to_string();

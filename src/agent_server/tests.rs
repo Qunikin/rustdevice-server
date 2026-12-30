@@ -1175,6 +1175,25 @@ async fn host_action_requires_auth_validates_action_and_reaches_dsh_role() {
         json!({ "type": "host_action", "action": "screen-off" })
     );
 
+    // The host-side auto-pairing action is also accepted and forwarded.
+    let response = send_host_action(
+        bearer_headers("hub-secret"),
+        State(state.clone()),
+        Json(HostActionRequest {
+            device_id: "dev-b".to_owned(),
+            action: "sunshine-pair".to_owned(),
+        }),
+    )
+    .await
+    .expect("sunshine-pair delivered");
+    assert_eq!(response.0["action"], json!("sunshine-pair"));
+    let forwarded = rx.try_recv().expect("bridge receives sunshine-pair");
+    let message: Value = serde_json::from_str(&forwarded).expect("json message");
+    assert_eq!(
+        message,
+        json!({ "type": "host_action", "action": "sunshine-pair" })
+    );
+
     // An offline/unknown device has no dsh role to receive the action.
     let (status, body) = send_host_action(
         bearer_headers("hub-secret"),
