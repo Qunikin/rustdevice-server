@@ -59,7 +59,7 @@ use tailnet::tailnet;
 // The hub ships as part of the main RustDevice server crate, but keeps its own reported version
 // so `/health`, `--help` and startup output stay compatible with existing 21122 deployments.
 const AGENT_SERVER_VERSION: &str = "0.1.0";
-const DEFAULT_PORT: u16 = 21122;
+const DEFAULT_PORT: u16 = 2120;
 
 struct Config {
     bind: IpAddr,
