@@ -316,6 +316,20 @@ http://<hub>:21122/dsh/<device-id>/?token=<hub-token>
   `extended-display.json` + live helper pid) wins over the Xvfb runtime; otherwise Xvfb is
   reported as before; without either, a GNOME host that advertises the portal VIRTUAL source
   bit reports `gnome-mutter` available/idle.
+- **0.5.6 — physical-screen Sunshine targets (`virtual_display.desktops`)**: the hub now also
+  accepts an optional `desktops` array (at most 8 entries) on `host_capabilities.virtual_display`.
+  Each entry is `{index, connector, port_base, running}` plus optional `primary`/`pending` flags
+  (`index` 0–32 and unique, `connector` a short connector identifier such as `eDP-1`/`DP-3`,
+  `port_base` 1–65535, booleans for the rest). `index` is the RustDesk display-list index (the
+  client's `A1`/`A2` screen row), `port_base` is the Sunshine instance serving that monitor
+  (`47989` primary desktop, `49989` second desktop instance, `48989` extended instance);
+  `running` is that instance's state, `pending:true` marks a configured target that is not up
+  yet, and `primary:true` is only present on the session's primary monitor. The shape is e.g.
+  `desktops:[{index:0, connector:"eDP-1", port_base:49989, running:true},
+  {index:1, connector:"DP-3", port_base:47989, running:true, primary:true}]`. The field is
+  additive: xvfb/legacy payloads omit it and stay valid, unknown keys or bad types/ranges reject
+  the whole document (previous value kept). Hub unit tests cover the accepted running/pending
+  shapes and the rejection cases.
 - **Security boundary (0.5.0)**: the hub validates shape, size, schema and common secret patterns
   for `lastError`/`version`/`hostCapabilities` (0.5.0 closes the 0.4.3 P2-5 schema-whitelist gap),
   but redaction remains heuristic (short bare tokens may not be caught; `/api/dsh` is Bearer

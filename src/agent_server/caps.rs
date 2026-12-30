@@ -4,9 +4,13 @@
 // or ranges reject the whole document (the previous valid document is kept) and the payload is
 // never logged. This keeps `/api/dsh` shaped exactly as the client expects.
 
+use std::collections::BTreeSet;
+
 use serde_json::Value;
 
 pub(crate) const MAX_CAPABILITIES_BYTES: usize = 16 * 1024;
+/// Upper bound on `virtual_display.desktops` entries (one per physical monitor).
+const MAX_DESKTOP_TARGETS: usize = 8;
 const CAPABILITY_OS: [&str; 4] = ["linux", "windows", "macos", "android"];
 const CAPABILITY_BACKENDS: [&str; 5] = [
     "windows-idd",
@@ -45,6 +49,20 @@ fn bounded_identifier(value: &Value, max_chars: usize) -> bool {
     value
         .as_str()
         .map(|text| bounded_identifier_text(text, max_chars))
+        .unwrap_or(false)
+}
+
+/// Monitor connector identifier (`eDP-1`, `DP-3`, `Meta-0`, ...).
+fn connector_identifier(value: &Value) -> bool {
+    value
+        .as_str()
+        .map(|text| {
+            !text.is_empty()
+                && text.chars().count() <= 32
+                && text
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        })
         .unwrap_or(false)
 }
 
@@ -235,7 +253,7 @@ pub(crate) fn parse_host_capabilities(value: &Value) -> Result<Value, &'static s
     // 0.5.3: the four original keys stay required; a bounded set of optional runtime fields
     // (used by the Linux Xvfb virtual-display backend) is accepted when well-formed, while
     // unknown keys and bad types/ranges still reject the whole document.
-    const VIRTUAL_DISPLAY_KEYS: [&str; 16] = [
+    const VIRTUAL_DISPLAY_KEYS: [&str; 17] = [
         "available",
         "backend",
         "installed",
@@ -253,6 +271,8 @@ pub(crate) fn parse_host_capabilities(value: &Value) -> Result<Value, &'static s
         "logical_width",
         "logical_height",
         "controller_fit",
+        // 0.5.6 physical-monitor Sunshine targets (display index -> port base).
+        "desktops",
     ];
     let has_required = ["available", "backend", "installed", "reason"]
         .iter()
@@ -333,17 +353,7 @@ pub(crate) fn parse_host_capabilities(value: &Value) -> Result<Value, &'static s
         }
     }
     if let Some(value) = virtual_display.get("connector") {
-        let valid = value
-            .as_str()
-            .map(|text| {
-                !text.is_empty()
-                    && text.chars().count() <= 32
-                    && text
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            })
-            .unwrap_or(false);
-        if !valid {
+        if !connector_identifier(value) {
             return Err(
                 "host capabilities virtual_display.connector must be a short connector identifier",
             );
@@ -374,6 +384,78 @@ pub(crate) fn parse_host_capabilities(value: &Value) -> Result<Value, &'static s
     if let Some(value) = virtual_display.get("controller_fit") {
         if !value.is_boolean() {
             return Err("host capabilities virtual_display.controller_fit must be a boolean");
+        }
+    }
+    // 0.5.6: physical-monitor Sunshine targets. Each entry maps one RustDesk
+    // display index to the monitor connector and the Sunshine port base that
+    // streams it, so the client can switch physical screens by port.
+    if let Some(value) = virtual_display.get("desktops") {
+        let Some(entries) = value.as_array() else {
+            return Err("host capabilities virtual_display.desktops must be an array");
+        };
+        if entries.len() > MAX_DESKTOP_TARGETS {
+            return Err("host capabilities virtual_display.desktops has too many entries");
+        }
+        let mut seen_indexes = BTreeSet::new();
+        for entry in entries {
+            let Some(desktop) = entry.as_object() else {
+                return Err("host capabilities virtual_display.desktops entries must be objects");
+            };
+            if !["connector", "index", "port_base", "running"]
+                .iter()
+                .all(|key| desktop.contains_key(*key))
+                || !keys_within(
+                    desktop,
+                    &["connector", "index", "pending", "port_base", "primary", "running"],
+                )
+            {
+                return Err(
+                    "host capabilities virtual_display.desktops entries must have index, connector, port_base and running (optional primary, pending)",
+                );
+            }
+            let Some(index) = desktop.get("index").and_then(Value::as_u64) else {
+                return Err(
+                    "host capabilities virtual_display.desktops.index must be an integer in 0..=32",
+                );
+            };
+            if index > 32 {
+                return Err(
+                    "host capabilities virtual_display.desktops.index must be an integer in 0..=32",
+                );
+            }
+            if !seen_indexes.insert(index) {
+                return Err(
+                    "host capabilities virtual_display.desktops.index values must be unique",
+                );
+            }
+            if !matches!(desktop.get("connector"), Some(connector) if connector_identifier(connector))
+            {
+                return Err(
+                    "host capabilities virtual_display.desktops.connector must be a short connector identifier",
+                );
+            }
+            if !matches!(
+                desktop.get("port_base").and_then(Value::as_u64),
+                Some(port) if (1..=65535).contains(&port)
+            ) {
+                return Err(
+                    "host capabilities virtual_display.desktops.port_base must be a port number in 1..=65535",
+                );
+            }
+            if !bool_field(desktop, "running") {
+                return Err(
+                    "host capabilities virtual_display.desktops.running must be a boolean",
+                );
+            }
+            for key in ["primary", "pending"] {
+                if let Some(flag) = desktop.get(key) {
+                    if !flag.is_boolean() {
+                        return Err(
+                            "host capabilities virtual_display.desktops.primary/pending must be booleans",
+                        );
+                    }
+                }
+            }
         }
     }
     Ok(value.clone())

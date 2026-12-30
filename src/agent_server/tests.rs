@@ -10,6 +10,7 @@ use std::{
 
 use axum::{
     body::{to_bytes, Bytes},
+    Json,
     extract::{OriginalUri, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
 };
@@ -18,10 +19,10 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use super::{
-    clear_dsh_state, list_agents, list_dsh, unregister, AppState, DeviceEntry, Registry,
-    RelayState, RoleConnection,
+    clear_dsh_state, list_agents, list_dsh, send_host_action, unregister, AppState, DeviceEntry,
+    Registry, RelayState, RoleConnection,
 };
-use crate::agent::{parse_dsh_agent, MAX_LAST_ERROR_CHARS};
+use crate::agent::{parse_dsh_agent, HostActionRequest, MAX_LAST_ERROR_CHARS};
 use crate::caps::{parse_host_capabilities, MAX_CAPABILITIES_BYTES};
 use crate::dsh::{
     close_relay_ws_sessions, deliver_http_response, dsh_proxy, dsh_subpath, handle_register,
@@ -274,6 +275,48 @@ fn capabilities_accept_valid_documents_and_reject_non_objects_or_oversize() {
         "controller_fit": true
     });
     assert!(parse_host_capabilities(&extended_idle).is_ok());
+    // 0.5.6: physical-screen Sunshine targets map the RustDesk display index
+    // (A1/A2 row) to the monitor connector and Sunshine port base.
+    let mut desktops = valid_capabilities();
+    desktops["virtual_display"] = json!({
+        "backend": "gnome-mutter",
+        "available": true,
+        "installed": true,
+        "reason": null,
+        "running": true,
+        "mode": "extended",
+        "connector": "Meta-0",
+        "width": 3200,
+        "height": 2136,
+        "scale": 2.0,
+        "logical_width": 1600,
+        "logical_height": 1068,
+        "controller_fit": true,
+        "sunshine_running": true,
+        "sunshine_ports": [47984, 47989, 47990, 48010],
+        "desktops": [
+            {"index": 0, "connector": "eDP-1", "port_base": 49989, "running": true},
+            {"index": 1, "connector": "DP-3", "port_base": 47989, "running": true, "primary": true}
+        ]
+    });
+    assert!(parse_host_capabilities(&desktops).is_ok());
+    let mut desktops_pending = valid_capabilities();
+    desktops_pending["virtual_display"] = json!({
+        "backend": "gnome-mutter",
+        "available": true,
+        "installed": true,
+        "reason": null,
+        "running": true,
+        "mode": "extended",
+        "controller_fit": true,
+        "sunshine_running": true,
+        "sunshine_ports": [47984, 47989, 47990, 48010],
+        "desktops": [
+            {"index": 1, "connector": "DP-3", "port_base": 47989, "running": true, "primary": true},
+            {"index": 0, "connector": "eDP-1", "port_base": 49989, "running": false, "pending": true}
+        ]
+    });
+    assert!(parse_host_capabilities(&desktops_pending).is_ok());
     assert!(parse_host_capabilities(&json!(null)).is_err());
     assert!(parse_host_capabilities(&json!(["dsh"])).is_err());
     assert!(parse_host_capabilities(&json!("dsh")).is_err());
@@ -409,6 +452,65 @@ fn capabilities_reject_unknown_keys_bad_types_enums_and_ranges() {
     let mut bad_vd_fit = valid_capabilities();
     bad_vd_fit["virtual_display"]["controller_fit"] = json!("true");
     cases.push(("non-bool vd controller_fit", bad_vd_fit));
+    // 0.5.6 desktops: array of {index, connector, port_base, running, optional
+    // primary/pending}; unknown keys, bad types/ranges and duplicate indexes fail.
+    let mut bad_desktops_type = valid_capabilities();
+    bad_desktops_type["virtual_display"]["desktops"] = json!("eDP-1");
+    cases.push(("non-array vd desktops", bad_desktops_type));
+    let mut bad_desktops_entry_type = valid_capabilities();
+    bad_desktops_entry_type["virtual_display"]["desktops"] = json!(["eDP-1"]);
+    cases.push(("non-object vd desktops entry", bad_desktops_entry_type));
+    let mut bad_desktops_too_many = valid_capabilities();
+    bad_desktops_too_many["virtual_display"]["desktops"] = json!((0..9)
+        .map(|index| json!({"index": index, "connector": "eDP-1", "port_base": 49989, "running": true}))
+        .collect::<Vec<_>>());
+    cases.push(("too many vd desktops", bad_desktops_too_many));
+    let mut bad_desktops_missing = valid_capabilities();
+    bad_desktops_missing["virtual_display"]["desktops"] =
+        json!([{"index": 0, "connector": "eDP-1", "port_base": 49989}]);
+    cases.push(("vd desktops missing running", bad_desktops_missing));
+    let mut bad_desktops_extra = valid_capabilities();
+    bad_desktops_extra["virtual_display"]["desktops"] =
+        json!([{"index": 0, "connector": "eDP-1", "port_base": 49989, "running": true, "extra": 1}]);
+    cases.push(("extra vd desktops key", bad_desktops_extra));
+    let mut bad_desktops_index = valid_capabilities();
+    bad_desktops_index["virtual_display"]["desktops"] =
+        json!([{"index": 33, "connector": "eDP-1", "port_base": 49989, "running": true}]);
+    cases.push(("overlarge vd desktops index", bad_desktops_index));
+    let mut bad_desktops_index_type = valid_capabilities();
+    bad_desktops_index_type["virtual_display"]["desktops"] =
+        json!([{"index": "0", "connector": "eDP-1", "port_base": 49989, "running": true}]);
+    cases.push(("string vd desktops index", bad_desktops_index_type));
+    let mut bad_desktops_duplicate = valid_capabilities();
+    bad_desktops_duplicate["virtual_display"]["desktops"] = json!([
+        {"index": 0, "connector": "eDP-1", "port_base": 49989, "running": true},
+        {"index": 0, "connector": "DP-3", "port_base": 47989, "running": true}
+    ]);
+    cases.push(("duplicate vd desktops index", bad_desktops_duplicate));
+    let mut bad_desktops_connector = valid_capabilities();
+    bad_desktops_connector["virtual_display"]["desktops"] =
+        json!([{"index": 0, "connector": "eDP 1;rm", "port_base": 49989, "running": true}]);
+    cases.push(("bad vd desktops connector", bad_desktops_connector));
+    let mut bad_desktops_port = valid_capabilities();
+    bad_desktops_port["virtual_display"]["desktops"] =
+        json!([{"index": 0, "connector": "eDP-1", "port_base": 70000, "running": true}]);
+    cases.push(("bad vd desktops port_base", bad_desktops_port));
+    let mut bad_desktops_port_type = valid_capabilities();
+    bad_desktops_port_type["virtual_display"]["desktops"] =
+        json!([{"index": 0, "connector": "eDP-1", "port_base": "49989", "running": true}]);
+    cases.push(("string vd desktops port_base", bad_desktops_port_type));
+    let mut bad_desktops_running = valid_capabilities();
+    bad_desktops_running["virtual_display"]["desktops"] =
+        json!([{"index": 0, "connector": "eDP-1", "port_base": 49989, "running": "yes"}]);
+    cases.push(("non-bool vd desktops running", bad_desktops_running));
+    let mut bad_desktops_primary = valid_capabilities();
+    bad_desktops_primary["virtual_display"]["desktops"] =
+        json!([{"index": 0, "connector": "eDP-1", "port_base": 49989, "running": true, "primary": "true"}]);
+    cases.push(("non-bool vd desktops primary", bad_desktops_primary));
+    let mut bad_desktops_pending = valid_capabilities();
+    bad_desktops_pending["virtual_display"]["desktops"] =
+        json!([{"index": 0, "connector": "eDP-1", "port_base": 49989, "running": false, "pending": 1}]);
+    cases.push(("non-bool vd desktops pending", bad_desktops_pending));
     for (label, value) in cases {
         assert!(parse_host_capabilities(&value).is_err(), "{label} should be rejected");
     }
@@ -1017,6 +1119,75 @@ fn dsh_device_summary_serializes_agents_verbatim_and_keeps_other_fields() {
     let object = value.as_object().expect("object");
     assert!(!object.contains_key("direct"));
     assert!(!object.contains_key("agent"));
+}
+
+#[tokio::test]
+async fn host_action_requires_auth_validates_action_and_reaches_dsh_role() {
+    let state = Arc::new(test_state_with_token(Some("hub-secret")));
+    let mut rx = insert_dsh_device(&state, "dev-b", "conn-b", Vec::new());
+
+    // Missing bearer token -> 401.
+    let (status, body) = send_host_action(
+        HeaderMap::new(),
+        State(state.clone()),
+        Json(HostActionRequest {
+            device_id: "dev-b".to_owned(),
+            action: "mute".to_owned(),
+        }),
+    )
+    .await
+    .expect_err("host action requires auth");
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body.0["error"], json!("unauthorized"));
+
+    // Unknown actions are rejected before anything is sent to the bridge.
+    let (status, _) = send_host_action(
+        bearer_headers("hub-secret"),
+        State(state.clone()),
+        Json(HostActionRequest {
+            device_id: "dev-b".to_owned(),
+            action: "reboot".to_owned(),
+        }),
+    )
+    .await
+    .expect_err("unknown action is a bad request");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(rx.try_recv().is_err(), "invalid action must not be forwarded");
+
+    // A valid action is forwarded to the device's dsh role connection.
+    let response = send_host_action(
+        bearer_headers("hub-secret"),
+        State(state.clone()),
+        Json(HostActionRequest {
+            device_id: "dev-b".to_owned(),
+            action: "screen-off".to_owned(),
+        }),
+    )
+    .await
+    .expect("delivered");
+    assert_eq!(response.0["delivered"], json!(true));
+    assert_eq!(response.0["deviceId"], json!("dev-b"));
+    assert_eq!(response.0["action"], json!("screen-off"));
+    let forwarded = rx.try_recv().expect("bridge receives host_action");
+    let message: Value = serde_json::from_str(&forwarded).expect("json message");
+    assert_eq!(
+        message,
+        json!({ "type": "host_action", "action": "screen-off" })
+    );
+
+    // An offline/unknown device has no dsh role to receive the action.
+    let (status, body) = send_host_action(
+        bearer_headers("hub-secret"),
+        State(state.clone()),
+        Json(HostActionRequest {
+            device_id: "dev-missing".to_owned(),
+            action: "mute".to_owned(),
+        }),
+    )
+    .await
+    .expect_err("unknown device");
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body.0["error"], json!("target_not_connected"));
 }
 
 #[tokio::test]

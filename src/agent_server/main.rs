@@ -23,8 +23,14 @@ use std::{
         atomic::AtomicU64,
         Arc, Mutex,
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+/// How often the hub pings an agent connection.
+const AGENT_PING_INTERVAL: Duration = Duration::from_secs(10);
+/// An agent connection with no traffic (Pong included) for this long is dead and is unregistered
+/// so a powered-off host disappears from `/api/devices`, `/api/dsh` and `/api/agents` promptly.
+const AGENT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(30);
 
 use axum::{
     extract::{
@@ -44,6 +50,7 @@ use uuid::Uuid;
 
 use agent::{
     cleanup_delegated_on_disconnect, dispatch_agent_message, list_delegated, send_control,
+    send_host_action,
     ControlRecord, DshAgentStatus,
 };
 use dsh::{close_relay_ws_sessions, list_agents, list_dsh, DshAgent, DshDirect};
@@ -210,6 +217,7 @@ fn app(state: Arc<AppState>) -> Router {
         .route("/api/tailnet", get(tailnet))
         .route("/api/delegated", get(list_delegated))
         .route("/api/control", post(send_control))
+        .route("/api/host-action", post(send_host_action))
         .route("/ws/agent", get(ws_agent))
         .route("/dsh/:device_id", get(dsh::dsh_redirect))
         .route("/dsh/:device_id/", any(dsh::dsh_proxy_root))
@@ -344,6 +352,13 @@ async fn handle_agent(
     );
 
     let (mut sink, mut stream) = socket.split();
+    // Liveness: agents answer Ping with Pong automatically (node `ws` and browsers both do).
+    // Without this a host that loses power without closing its socket stays in the registry
+    // forever and keeps showing as online on the clients.
+    let mut ping = tokio::time::interval(AGENT_PING_INTERVAL);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping.tick().await;
+    let mut last_seen = Instant::now();
     loop {
         tokio::select! {
             outgoing = rx.recv() => {
@@ -358,15 +373,33 @@ async fn handle_agent(
             }
             incoming = stream.next() => {
                 match incoming {
-                    Some(Ok(Message::Text(text))) => dispatch_agent_message(&state, &device_id, &role, &connection_id, &text),
+                    Some(Ok(Message::Text(text))) => {
+                        last_seen = Instant::now();
+                        dispatch_agent_message(&state, &device_id, &role, &connection_id, &text);
+                    }
                     Some(Ok(Message::Ping(payload))) => {
+                        last_seen = Instant::now();
                         if sink.send(Message::Pong(payload)).await.is_err() {
                             break;
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {}
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {
+                        last_seen = Instant::now();
+                    }
                     Some(Err(_)) => break,
+                }
+            }
+            _ = ping.tick() => {
+                if last_seen.elapsed() >= AGENT_LIVENESS_TIMEOUT {
+                    println!(
+                        "[agent] liveness timeout device={} role={} connection={}",
+                        device_id, role, connection_id
+                    );
+                    break;
+                }
+                if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
                 }
             }
         }
@@ -595,7 +628,7 @@ fn print_help() {
 RustDevice device-agent hub on port {DEFAULT_PORT}.\n\n\
 USAGE:\n  rustdevice-agent-server [--bind <ip>] [--port <port>] [--token <secret>]\n\n\
 OPTIONS:\n  --bind <ip>      Bind address (default 0.0.0.0 or RUSTDEVICE_AGENT_BIND)\n  --port <port>    Listen port (default 21122 or RUSTDEVICE_AGENT_PORT)\n  --token <secret> Shared agent token (required for non-loopback bind; also RUSTDEVICE_AGENT_TOKEN)\n  -h, --help       Show this help\n\n\
-ENDPOINTS:\n  GET  /health\n  GET  /api/devices\n  GET  /api/dsh\n  GET  /api/agents\n  GET  /api/tailnet\n  POST /api/control\n  WS   /ws/agent?device_id=...&role=client|dsh&token=...&name=...\n  GET  /dsh/<device_id>/?token=<hub-token>   (DSH web UI relay; sets a DSH relay cookie)\n  WS   /dsh/<device_id>/api/remote.mux      (DSH WebSocket relay)\n",
+ENDPOINTS:\n  GET  /health\n  GET  /api/devices\n  GET  /api/dsh\n  GET  /api/agents\n  GET  /api/tailnet\n  POST /api/control\n  POST /api/host-action\n  WS   /ws/agent?device_id=...&role=client|dsh&token=...&name=...\n  GET  /dsh/<device_id>/?token=<hub-token>   (DSH web UI relay; sets a DSH relay cookie)\n  WS   /dsh/<device_id>/api/remote.mux      (DSH WebSocket relay)\n",
         AGENT_SERVER_VERSION
     );
 }

@@ -335,6 +335,57 @@ pub(crate) async fn send_control(
     })))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostActionRequest {
+    pub(crate) device_id: String,
+    pub(crate) action: String,
+}
+
+/// `POST /api/host-action`: remote host actions triggered from a controller's device bubble.
+/// Forwarded to the target device's bridge (`dsh` role), which runs the local action
+/// (screen off/on via the extended-display helper, mute/unmute via PipeWire).
+pub(crate) async fn send_host_action(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<HostActionRequest>,
+) -> ApiResult {
+    if !is_authorized(&state, bearer_token(&headers)) {
+        return Err(unauthorized());
+    }
+    let device_id = request.device_id.trim();
+    let action = request.action.trim();
+    if device_id.is_empty() {
+        return Err(bad_request("deviceId is required"));
+    }
+    if !matches!(action, "screen-off" | "screen-on" | "mute" | "unmute") {
+        return Err(bad_request(
+            "action must be screen-off, screen-on, mute or unmute",
+        ));
+    }
+    let payload = json!({ "type": "host_action", "action": action }).to_string();
+    let sender = role_sender(&state, device_id, "dsh");
+    let Some((connection_id, tx)) = sender else {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "target_not_connected" })),
+        ));
+    };
+    if tx.send(payload).is_err() {
+        unregister(&state, device_id, "dsh", &connection_id);
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "target_not_connected" })),
+        ));
+    }
+    println!("[host-action] {action} -> {device_id}");
+    Ok(Json(json!({
+        "delivered": true,
+        "deviceId": device_id,
+        "action": action,
+    })))
+}
+
 pub(crate) async fn list_delegated(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
