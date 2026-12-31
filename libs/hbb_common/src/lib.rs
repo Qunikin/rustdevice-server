@@ -478,8 +478,6 @@ pub struct VersionCheckRequest {
     #[serde(default)]
     pub arch: String,
     #[serde(default)]
-    pub device_id: Vec<u8>,
-    #[serde(default)]
     pub typ: String,
 }
 
@@ -500,14 +498,11 @@ pub fn version_check_request(typ: String) -> (VersionCheckRequest, String) {
     let os = system.distribution_id();
     let os_version = system.os_version().unwrap_or_default();
     let arch = std::env::consts::ARCH.to_string();
-    #[allow(deprecated)]
-    let device_id = fingerprint::get_fingerprint(None, None);
     (
         VersionCheckRequest {
             os,
             os_version,
             arch,
-            device_id,
             typ,
         },
         URL.to_string(),
@@ -534,7 +529,7 @@ mod test {
 
     #[test]
     fn test_mangle() {
-        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 16, 32), 21116));
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 16, 32), 2116));
         assert_eq!(addr, AddrMangle::decode(&AddrMangle::encode(addr)));
 
         let addr = "[2001:db8::1]:8080".parse::<SocketAddr>().unwrap();
