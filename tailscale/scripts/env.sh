@@ -24,7 +24,7 @@ HS_CONFIG="${HS_CONFIG:-$TS_RUNTIME/headscale-config.yaml}"
 HS_SOCKET="$TS_RUNTIME/headscale.sock"
 HS_PID_FILE="$TS_RUNTIME/headscale.pid"
 HS_LOG="$TS_RUNTIME/headscale.log"
-HS_HEALTH_URL="${HS_HEALTH_URL:-http://127.0.0.1:8080/health}"
+HS_HEALTH_URL="${HS_HEALTH_URL:-http://127.0.0.1:2111/health}"
 
 TS_DIR="$TS_BIN/tailscale_1.106.6_amd64"
 TAILSCALE="$TS_DIR/tailscale"
@@ -42,5 +42,5 @@ TS_CTL_URL="${TS_CTL_URL:-}"
 if [ -z "$TS_CTL_URL" ] && [ -f "$HS_CONFIG" ]; then
   TS_CTL_URL="$(awk '/^server_url:/{print $2; exit}' "$HS_CONFIG")"
 fi
-TS_CTL_URL="${TS_CTL_URL:-http://127.0.0.1:8080}"
-HS_PORT="${HS_PORT:-8080}"
+TS_CTL_URL="${TS_CTL_URL:-http://127.0.0.1:2111}"
+HS_PORT="${HS_PORT:-2111}"

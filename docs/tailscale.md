@@ -5,7 +5,7 @@ the host, and an **embedded Tailscale engine** on Android — users do **not** i
 Tailscale app. The host and the Android client join a private tailnet (`100.64.0.0/10`) and
 RustDevice traffic (hub/DSH, hbbs/hbbr, Sunshine TCP) is reachable on the host's tailnet IP
 (`100.64.0.1` in the 0.5.3-F validation setup). No Tailscale SaaS dependency; the control plane is
-local (`http://<host-lan-ip>:8080`) and the data plane is WireGuard between peers.
+local (`http://<host-lan-ip>:2111`) and the data plane is WireGuard between peers.
 
 > **0.5.3-F scope & status**
 > - Validated on a real tablet: Android-arm64 `tailscaled`/`tailscale` built from source
@@ -28,27 +28,94 @@ local (`http://<host-lan-ip>:8080`) and the data plane is WireGuard between peer
 > [`../scripts/build-tailscale-android.sh`](../scripts/build-tailscale-android.sh) builds the
 > Android arm64 engine. Validation evidence: `debug/tmp/r93_tailscale_report.md` and
 > `debug/tmp/r93_tailscale_evidence.txt` (working tree, not committed here).
+>
+> **Port numbering:** operational text below uses the current defaults (hbbs/hbbr 2114-2119,
+> agent hub 2120, Headscale 2111). The original 0.5.3-F validation used the pre-0.5.10 numbering (hbbs
+> 21115-21119, agent hub 21122, Headscale 8080); those references are normalized here.
+
+## Managed by `rustdevice-agent-server`
+
+Starting `rustdevice-agent-server` starts and manages the host tailnet by default
+(on a background thread, so the hub serves immediately):
+
+1. ensures Headscale on `0.0.0.0:2111` and waits for its `/health`;
+2. ensures the Headscale user and reusable preauth key files (0600, never printed);
+3. starts userspace `tailscaled`, joins it to the control URL as `rustdevice-host`, and verifies
+   the assigned `100.64.0.0/10` IPv4;
+4. publishes the default `tailscale serve --tcp` forwards and reads them back;
+5. writes the schema-1 `tailnet.json` consumed by `GET /api/tailnet`.
+
+Opt out with `--no-tailnet` or `RUSTDEVICE_TAILNET_DISABLED=1` (`RUSTDEVICE_TAILNET_AUTOSTART=0`
+also disables it). If the three host executables or the runtime directory are unavailable, the
+hub logs a clear `[tailnet] warning: ...` and keeps running; it never crashes because of the
+tailnet. The start is idempotent: a healthy Headscale matching the managed config, a running
+tailscaled with the expected socket, an already-joined host, existing valid key files and
+already-published serve ports are reused without restarting processes.
+
+### Migration from the legacy 8080 layout
+
+- The Headscale config is rewritten in place: only `server_url` and `listen_addr` change to the
+  new control URL/port (2111 by default). SQLite (`db.sqlite*`), `noise_private.key`,
+  `derp_server_private.key` and all other settings stay untouched, so node records, users and
+  keys survive.
+- The running host tailscaled is detected via `tailscale debug prefs`/`ControlURL`; when it still
+  points at the old control URL, `tailscale up --login-server=<new> --force-reauth` is run with
+  the host preauth key (via `--auth-key=file:`, never argv) to rejoin the same Headscale
+  database. The existing tailscaled state keeps the machine key/node identity.
+- The new `tailnet.json` carries `control_url` with the new port; `/api/tailnet` returns it.
+- Set `RUSTDEVICE_TAILNET_CONTROL_PORT=8080` to keep the old port deliberately.
+
+### Paths, binaries and overrides
+
+- State file: `RUSTDEVICE_TAILNET_STATE`, else `RUSTDEVICE_TAILNET_RUNTIME/tailnet.json`, else
+  `../debug/runtime/ts/tailnet.json` relative to the hub working directory (the same rules as
+  `GET /api/tailnet`).
+- Runtime directory: `RUSTDEVICE_TAILNET_RUNTIME`, else the parent of an explicit state file,
+  else the parent of the default state path (`<workspace>/debug/runtime/ts` when the hub runs from
+  `rustdevice-server/`).
+- Binaries: `RUSTDEVICE_TAILNET_DIR`; bundled `<hub-exe-dir>/tailnet/`; or the repository
+  `debug/tools/ts` / `tailscale/bin` discovered walking up from the hub executable and working
+  directory.
+- Other overrides: `RUSTDEVICE_TAILNET_CONTROL_PORT` (default 2111),
+  `RUSTDEVICE_TAILNET_CONTROL_URL`, `RUSTDEVICE_TAILNET_LAN_IP`,
+  `RUSTDEVICE_TAILNET_SERVE_PORTS`, `RUSTDEVICE_TAILNET_HOSTNAME`,
+  `RUSTDEVICE_TAILNET_USER`, `RUSTDEVICE_TAILNET_METRICS_PORT`,
+  `RUSTDEVICE_TAILNET_STUN_PORT`, `RUSTDEVICE_TAILNET_WG_PORT`.
+- The manual `tailscale/scripts` layout (`tailscale/runtime`, `tailscale/bin`) is shared by
+  starting the hub with `RUSTDEVICE_TAILNET_RUNTIME=$PWD/tailscale/runtime` and optionally
+  `RUSTDEVICE_TAILNET_DIR=$PWD/tailscale/bin`.
+
+**Packaging:** binaries are not committed. `scripts/fetch-tailscale.sh` pins and populates
+`headscale` 0.29.9 and `tailscale`/`tailscaled` 1.106.6 under `tailscale/bin/`; deployments must
+ship those three executables (for example in a `tailnet/` directory next to
+`rustdevice-agent-server`, or via `RUSTDEVICE_TAILNET_DIR`). Without them the hub logs a warning
+and continues. The managed runtime directory must be writable by the hub user and is kept 0700
+with 0600 config/keys/state/logs; auth keys are only referenced by file path.
+
+The default serve forwards (2116, 2117, 2118, 2120, 21123, 47984, 47989, 47990, 48010) match the
+client's `rustdevice --tailnet` defaults; `RUSTDEVICE_TAILNET_SERVE_PORTS` overrides the list.
+Headscale's 2115 NAT-test and 2119 hbbr WebSocket ports are not published by default.
 
 ## Architecture (final, 0.5.3-F)
 
 ```
                        LAN 10.222.x.x (plain HTTP control + WireGuard direct)
   ┌──────────────────────────── host ─────────────────────────────┐
-  │ Headscale 0.29.9: listen 0.0.0.0:8080, /health                │
+  │ Headscale 0.29.9: listen 0.0.0.0:2111, /health                │
   │   SQLite/noise keys in runtime/ (0600); embedded DERP region  │
   │   999 + STUN 3478 (only to satisfy headscale's non-empty      │
   │   DERP map requirement; DERP relay not usable over HTTP)      │
   │                                                               │
   │ tailscaled 1.106.6 userspace-networking (rustdevice-host)     │
   │   tailnet IP 100.64.0.1, UDP 41641                             │
-  │   `tailscale serve --tcp`: 21116 21117 21118 21122 21123      │
+  │   `tailscale serve --tcp`: 2116 2117 2118 2120 21123      │
   │     47984 47989 47990 48010 -> 127.0.0.1:<same>               │
   │                                                               │
-  │ Existing services (unchanged): hbbs 21115-21118, hbbr         │
-  │   21117/21119, agent hub 21122, DSH bridge direct 21123,      │
+  │ Existing services (unchanged): hbbs 2115-2118, hbbr         │
+  │   2117/2119, agent hub 2120, DSH bridge direct 21123,      │
   │   Sunshine 47984/47989/47990/48010 (+UDP 47998-48000)         │
   └───────────────────────────────────────────────────────────────┘
-          ▲ control http://10.222.137.205:8080       ▲ WireGuard direct (LAN)
+          ▲ control http://10.222.137.205:2111       ▲ WireGuard direct (LAN)
           │                                           │
   ┌───────┴──────────── Android client ───────────────┴───────────┐
   │ RustDevice app (final target: embedded tailscaled + SOCKS5)   │
@@ -117,7 +184,7 @@ Headscale / Tailscale:
 
 | Port | Proto | Bind | Purpose |
 |---|---|---|---|
-| 8080 | TCP | 0.0.0.0 | Headscale control HTTP (`server_url`) + embedded DERP HTTP endpoint |
+| 2111 | TCP | 0.0.0.0 | Headscale control HTTP (`server_url`) + embedded DERP HTTP endpoint |
 | 9091 | TCP | 127.0.0.1 | Headscale metrics/debug (local only) |
 | 3478 | UDP | 0.0.0.0 | Embedded DERP STUN (region 999) |
 | 41641 | UDP | 0.0.0.0 | Host tailscaled WireGuard/disco endpoint |
@@ -126,16 +193,16 @@ Headscale / Tailscale:
 | abstract `@r93-ts` | — | tablet shell domain | **validation only**: CLI↔tailscaled on the tablet |
 | 1055 | TCP | tablet `127.0.0.1` | embedded `tailscaled --socks5-server` (SOCKS5, TCP CONNECT) |
 
-Host `tailscale serve --tcp` (all → `127.0.0.1:<same>`): **21116** hbbs ID TCP, **21117** hbbr
-relay TCP, **21118** hbbs WebSocket, **21122** agent hub, **21123** DSH bridge direct listener,
+Host `tailscale serve --tcp` (all → `127.0.0.1:<same>`): **2116** hbbs ID TCP, **2117** hbbr
+relay TCP, **2118** hbbs WebSocket, **2120** agent hub, **21123** DSH bridge direct listener,
 **47984 / 47989 / 47990 / 48010** Sunshine HTTPS/HTTP/Web UI/control (TCP only).
 
-Existing LAN listeners are unchanged; the only new host listeners are Headscale (8080, 3478,
+Existing LAN listeners are unchanged; the only new host listeners are Headscale (2111, 3478,
 9091) and userspace tailscaled UDP 41641.
 
 ## Configuration & runtime files
 
-| Path (validation `debug/runtime/ts/`, deployment `tailscale/runtime/`) | Mode | Notes |
+| Path (`debug/runtime/ts/` hub default; `tailscale/runtime/` manual scripts; or `RUSTDEVICE_TAILNET_RUNTIME`) | Mode | Notes |
 |---|---|---|
 | `headscale-config.yaml` | 0600 | rendered from `tailscale/config/headscale-config.example.yaml` |
 | `noise_private.key`, `derp_server_private.key` | 0600 | auto-generated; **secret** |
@@ -149,8 +216,8 @@ Existing LAN listeners are unchanged; the only new host listeners are Headscale 
 
 Config decisions:
 
-- `server_url: http://<HOST_LAN_IP>:8080` (LAN IP, not `127.0.0.1`; the Android client must reach
-  the control server), `listen_addr: 0.0.0.0:8080`.
+- `server_url: http://<HOST_LAN_IP>:2111` (LAN IP, not `127.0.0.1`; the Android client must reach
+  the control server), `listen_addr: 0.0.0.0:2111`.
 - **DERP**: Headscale 0.29.x refuses an empty DERP map (`initial DERPMap is empty, Headscale
   requires at least one entry`), so the template enables the embedded region (999, STUN 3478,
   `urls: []`, `auto_update_enabled: false`). **Over plain HTTP the embedded DERP TLS endpoint is
@@ -182,38 +249,27 @@ Validation scripts (`debug/tools/`, same logic, runtime under `debug/runtime/ts/
 `r93_tailscale_serve_start.sh`, `r93_tailscale_status.sh`, `r93_tailscale_ping.sh`,
 `r93_tailscale_tailnet_json.sh`, `r93_tailscale_root_start.sh` (kernel TUN, not executed).
 
-Host automation interface (for `tailnet-host` integration): call the scripts (idempotent, no key
-printing, only their own PID files are touched) and read **`debug/runtime/ts/tailnet.json`**
-(0600; paths/URLs/IPs only, no key material):
+Host automation interface: both `rustdevice-agent-server` (managed host, see above) and
+`rustdevice --tailnet` write **`debug/runtime/ts/tailnet.json`** (0600, schema 1; paths/URLs/IPs
+only, no key material), and the hub serves it at `GET /api/tailnet` (Bearer hub token):
 
 ```json
 {
-  "schema": "rustdevice.tailnet.v1",
-  "control_url": "http://10.222.137.205:8080",
-  "hostname": "rustdevice-host",
+  "schema": 1,
+  "control_url": "http://10.222.137.205:2111",
   "host_tailnet_ip": "100.64.0.1",
-  "host_id": 1,
-  "host_serve_tcp_ports": [21116, 21117, 21118, 21122, 21123, 47984, 47989, 47990, 48010],
-  "hub_tailnet_url": "http://100.64.0.1:21122",
-  "bridge_direct_tailnet_url": "http://100.64.0.1:21123",
-  "headscale": {"config": "...", "bin": "...", "health_url": "http://127.0.0.1:8080/health"},
-  "host_tailscale": {"bin_dir": "...", "socket": "...", "statedir": "...", "start_script": "...", "serve_script": "..."},
-  "authkey_host_file": ".../authkey-host.txt",
-  "authkey_tablet_file": ".../authkey-tablet.txt",
-  "secrets_note": "authkey files are 0600 and referenced by path only",
-  "android_embedded": {
-    "binary_dir": ".../debug/tools/ts/android-arm64",
-    "on_tablet_dir": "/data/local/tmp/ts",
-    "socks5": "127.0.0.1:1055",
-    "on_tablet": {"tailscaled_bin": "...", "tailscale_bin": "...", "socket": "...", "statedir": "...", "authkey_file": "...", "hostname": "tablet-embed"}
-  }
+  "host_id": "100.64.0.1",
+  "enrollment": {"authkey_file": "/abs/path/debug/runtime/ts/authkey-tablet.txt"},
+  "served_ports": [2116, 2117, 2118, 2120, 21123, 47984, 47989, 47990, 48010],
+  "updated_at": "2027-01-01T00:00:00Z"
 }
 ```
 
-`r93_tailscale_tailnet_json.sh` regenerates it from live state (falls back to 100.64.0.1 / node 1).
-The tablet preauth key contents are **only** in `authkey-tablet.txt`; a hub `/api/tailnet`
-endpoint can read that file (or receive its path) and hand the key to the client. The key prefix
-is `hskey-auth-` (headscale 0.29 format).
+The older `rustdevice.tailnet.v1` file is replaced on start; `/api/tailnet` expects schema 1.
+`enrollment.authkey_file` is an absolute path (relative paths are resolved from the state file
+directory and must not contain `..`). The tablet preauth key contents are **only** in
+`authkey-tablet.txt`; the hub reads it per request and never logs or returns the path. The key
+prefix is `hskey-auth-` (headscale 0.29 format).
 
 ### Android engine build & manual validation (repeatable)
 
@@ -231,12 +287,12 @@ adb shell 'cd /data/local/tmp/ts && HOME=/data/local/tmp/ts XDG_CACHE_HOME=/data
   nohup ./tailscaled --tun=userspace-networking --socket=@r93-ts --statedir=/data/local/tmp/ts/state \
   --socks5-server=127.0.0.1:1055 --port=0 --no-logs-no-support >> /data/local/tmp/ts/ts.log 2>&1 &'
 adb shell 'cd /data/local/tmp/ts && HOME=/data/local/tmp/ts ./tailscale --socket=@r93-ts up \
-  --login-server=http://10.222.137.205:8080 --auth-key=file:/data/local/tmp/ts/authkey \
+  --login-server=http://10.222.137.205:2111 --auth-key=file:/data/local/tmp/ts/authkey \
   --hostname=tablet-embed --accept-dns=false --reset'
 adb shell 'rm -f /data/local/tmp/ts/authkey'
 # checks
 adb shell 'cd /data/local/tmp/ts && HOME=/data/local/tmp/ts ./tailscale --socket=@r93-ts status'
-adb shell '/system/bin/curl -sS -m 8 --socks5-hostname 127.0.0.1:1055 http://100.64.0.1:21122/health'
+adb shell '/system/bin/curl -sS -m 8 --socks5-hostname 127.0.0.1:1055 http://100.64.0.1:2120/health'
 # stop
 adb shell 'cd /data/local/tmp/ts && HOME=/data/local/tmp/ts ./tailscale --socket=@r93-ts down; kill $(cat /data/local/tmp/ts/ts.pid)'
 ```
@@ -251,9 +307,9 @@ Validated from the tablet **through the embedded client's SOCKS5 proxy** (`127.0
 
 | Target (host) | Result |
 |---|---|
-| `http://100.64.0.1:21122/health` | `{"devices":1,"dsh":1,"ok":true,"service":"rustdevice-agent-server","version":"0.1.0"}` |
+| `http://100.64.0.1:2120/health` | `{"devices":1,"dsh":1,"ok":true,"service":"rustdevice-agent-server","version":"0.1.0"}` |
 | `http://100.64.0.1:21123/health` | `{"ok":true,"service":"rustdevice-dsh-direct","version":"0.4.0"}` |
-| `100.64.0.1:21118` (hbbs WebSocket) | TCP connect succeeds (empty HTTP reply = reached hbbs) |
+| `100.64.0.1:2118` (hbbs WebSocket) | TCP connect succeeds (empty HTTP reply = reached hbbs) |
 | `https://100.64.0.1:47984` (Sunshine HTTPS) | TCP/TLS reaches Sunshine (it requires a client certificate → BoringSSL `CERTIFICATE_REQUIRED`) |
 | `tailscale ping 100.64.0.1` from tablet | pong via 10.222.137.205:41641, 9 ms |
 | `tailscale ping 100.64.0.2` from host | pong via 10.222.29.116:58391, 37 ms |
@@ -270,14 +326,14 @@ network:
   or from the host runtime, then route RustDesk/DSH connections through that SOCKS5 proxy.
   `tailnet-client`/lead own this (APK with `jniLibs`, auto-start, proxy wiring).
 - **RustDesk media/UDP over the tailnet is not validated**: the validated SOCKS5 path is TCP
-  CONNECT only. RustDesk's direct/relay traffic can use TCP (hbbs 21116 TCP, hbbr 21117/21119,
+  CONNECT only. RustDesk's direct/relay traffic can use TCP (hbbs 2116 TCP, hbbr 2117/2119,
   TCP hole-punching / relay), but UDP hole-punching/media via SOCKS5 or `tailscaled` userspace
   was not exercised. For full TUN (UDP inbound/outbound: RustDesk direct UDP, Sunshine video
   47998-48000, DERP) use the kernel-TUN fallback on the host (below); on Android a VPN service
   would be needed (the very thing the new direction avoids) — evaluate TCP relay vs. TUN for the
   Android side in the client task.
 - **DSH hub URL**: the app's existing `Settings → RustDevice DSH relay → DSH hub URL`
-  (`rustdevice-dsh-hub`) can be pointed at `http://100.64.0.1:21122` to force the Agent/DSH page
+  (`rustdevice-dsh-hub`) can be pointed at `http://100.64.0.1:2120` to force the Agent/DSH page
   through the tailnet; the bridge's `/api/dsh` `direct.urls` only include `100.64.0.1` after the
   bridge (re)starts with the tailnet up or with `--direct-advertise 100.64.0.1`. Neither was
   changed in 0.5.3-F; the direct listener's `/health` and token-gated UI work on `100.64.0.1:21123`.
@@ -288,7 +344,7 @@ network:
 
 Userspace tailscaled has no `tailscale0`; inbound is TCP-only via `tailscale serve` and our
 Android engine reaches the host through SOCKS5 (TCP). For full TUN on the host (UDP RustDesk
-media, Sunshine video, hbbs UDP 21116, direct-IP access):
+media, Sunshine video, hbbs UDP 2116, direct-IP access):
 
 ```bash
 sudo bash debug/tools/r93_tailscale_root_start.sh     # deployment: sudo bash tailscale/scripts/root-start.sh
@@ -307,7 +363,7 @@ the validation report for the user/lead.
 ## History: standalone app path (abandoned)
 
 The initial 0.5.3-F attempt followed the Headscale Android docs (standalone Tailscale app 1.106.7:
-`Use an alternate server` = `http://10.222.137.205:8080` + `Use an auth key`). The APK was
+`Use an alternate server` = `http://10.222.137.205:2111` + `Use an auth key`). The APK was
 installed via MIUI's system installer (USB-install confirmation + Shell install permission + the
 unverified-app prompt), VPN consent was granted and the custom control server was entered, but
 the user redirected on 2026-12-28 14:47 to embedded-engine integration instead of a separate app.
@@ -324,14 +380,14 @@ a fallback to the standalone app is ever desired.
   enrolment. Rotate with `scripts/keygen.sh --force`; expire old keys with `headscale preauthkeys
   list|expire`. On the tablet, remove `/data/local/tmp/ts/authkey` immediately after `up`
   (validation did).
-- **Control plane is plain HTTP** on the LAN (`http://<host>:8080`), no TLS, no password on the
+- **Control plane is plain HTTP** on the LAN (`http://<host>:2111`), no TLS, no password on the
   Unix socket (0700). Preauth keys gate node registration; any LAN host can read `/health` and
   reach control endpoints. Use only on a trusted LAN or put TLS/reverse proxy in front before
   untrusted networks. Headscale docs recommend TLS; HTTP is a 0.5.3-F LAN simplification.
 - **Data plane** is WireGuard between peers, keys distributed by the local Headscale. DERP is not
   used for data in validation (its HTTP endpoint is unusable).
 - **Exposure**: `tailscale serve` publishes only the listed TCP ports to tailnet members (must be
-  registered in this Headscale), not to the LAN. Hub (21122) and direct listener (21123) keep their
+  registered in this Headscale), not to the LAN. Hub (2120) and direct listener (21123) keep their
   own tokens; `/health` is public. Existing LAN listeners are unchanged.
 - **Tablet**: validation used `/data/local/tmp/ts` (world-writable dir, shell domain) and an
   abstract socket; binaries are static and read-only to the shell user; no VPN was enabled.
@@ -352,7 +408,7 @@ a fallback to the standalone app is ever desired.
 | Headscale control + host/tablet tailnet join (host authkey; Android engine authkey) | validated (host 100.64.0.1, tablet-embed 100.64.0.2) |
 | Tailnet transport both ways (ping 9 ms / 37 ms, direct LAN) | validated |
 | Android arm64 engine on real device (static linux/arm64, userspace + SOCKS5) | validated in shell domain (`/data/local/tmp` + `@r93-ts`); **not** inside the RustDevice app process |
-| SOCKS5 → tailnet → host serve → RustDevice hub (21122), DSH bridge direct (21123), hbbs TCP 21118, Sunshine TCP 47984 | validated reachability/health |
+| SOCKS5 → tailnet → host serve → RustDevice hub (2120), DSH bridge direct (21123), hbbs TCP 2118, Sunshine TCP 47984 | validated reachability/health |
 | RustDevice app automatically starting engine + routing RustDesk/DSH via SOCKS5 (`jniLibs`, `/api/tailnet`) | **not done** — `tailnet-client`/lead |
 | RustDevice full e2e over tailnet (remote desktop, DSH page) | **not done** (lead/e2e; client integration pending) |
 | Standalone Tailscale Android app | abandoned (installed, force-stopped, not logged in, no VPN) |
@@ -379,7 +435,7 @@ a fallback to the standalone app is ever desired.
   shell domain.
 - `tailscale up` hangs / `fetch control key ... connection timed out` → the process domain has no
   network (run-as) or `server_url` is not reachable (must be LAN IP for clients); check
-  `curl http://<LAN-IP>:8080/health` from the same domain.
+  `curl http://<LAN-IP>:2111/health` from the same domain.
 - `100.64.0.1:PORT` unreachable via SOCKS5 → check the port is in `serve-start.sh` and listed by
   `tailscale serve status`; check the host node is online in `headscale nodes list`; use
   `curl --socks5-hostname 127.0.0.1:1055` (not `--socks5`, to resolve via proxy).

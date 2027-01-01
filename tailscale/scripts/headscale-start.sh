@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start the user-mode Headscale control server (listen 0.0.0.0:8080) and wait for /health.
+# Start the user-mode Headscale control server (listen 0.0.0.0:2111) and wait for /health.
 # Idempotent. Secrets stay in tailscale/runtime/ (0600); nothing sensitive is printed.
 set -euo pipefail
 . "$(dirname "$0")/env.sh"

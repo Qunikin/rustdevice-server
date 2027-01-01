@@ -29,8 +29,8 @@ use crate::dsh::{
     parse_dsh_agents, DshAgent, DshDeviceSummary,
 };
 use crate::tailnet::{
-    read_tailnet_response, tailnet, tailnet_state_path_from, DEFAULT_TAILNET_STATE_PATH,
-    TAILNET_STATE_ENV,
+    read_tailnet_response, tailnet, tailnet_state_path_from, tailnet_state_path_from_env,
+    DEFAULT_TAILNET_STATE_PATH, TAILNET_STATE_ENV,
 };
 
 fn agent_json() -> Value {
@@ -1940,5 +1940,17 @@ fn tailnet_state_path_defaults_and_env_override() {
     assert_eq!(
         tailnet_state_path_from(Some("relative/tailnet.json")),
         PathBuf::from("relative/tailnet.json")
+    );
+    assert_eq!(
+        tailnet_state_path_from_env(None, Some("/tmp/hub-runtime")),
+        PathBuf::from("/tmp/hub-runtime/tailnet.json")
+    );
+    assert_eq!(
+        tailnet_state_path_from_env(Some("/tmp/hub-state.json"), Some("/tmp/hub-runtime")),
+        PathBuf::from("/tmp/hub-state.json")
+    );
+    assert_eq!(
+        tailnet_state_path_from_env(None, Some("")),
+        PathBuf::from(DEFAULT_TAILNET_STATE_PATH)
     );
 }

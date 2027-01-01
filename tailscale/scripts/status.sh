@@ -53,6 +53,6 @@ else
 fi
 
 echo "== local sockets =="
-ss -ltnp 2>/dev/null | grep -E ':(8080|9091|21116|21117|21118|21122|21123|47984|47989|47990|48010)\b' | awk '{print $4, $6}' | sed -E 's/users:\(\("([^"]+)".*pid=([0-9]+).*/\1 pid=\2/' | sort -u || true
+ss -ltnp 2>/dev/null | grep -E ':(2111|9091|2114|2115|2116|2117|2118|2119|2120|21123|47984|47989|47990|48010)\b' | awk '{print $4, $6}' | sed -E 's/users:\(\("([^"]+)".*pid=([0-9]+).*/\1 pid=\2/' | sort -u || true
 echo "== authkey files (perms only) =="
 ls -l "$TS_RUNTIME"/authkey-*.txt 2>/dev/null | awk '{print $1, $NF}' || true

@@ -65,7 +65,7 @@ if [ -f "$HS_CONFIG" ]; then
 else
   sed -e "s#__HOST_IP__#${HOST_IP}#g" -e "s#__RUNTIME_DIR__#${TS_RUNTIME}#g" "$TEMPLATE" >"$HS_CONFIG"
   chmod 600 "$HS_CONFIG"
-  echo "rendered $HS_CONFIG (server_url http://${HOST_IP}:8080)"
+  echo "rendered $HS_CONFIG (server_url http://${HOST_IP}:2111)"
 fi
 
 # 3. start
@@ -82,7 +82,7 @@ else
 fi
 
 echo
-echo "control server : http://${HOST_IP}:8080  (tablet: custom control server URL)"
+echo "control server : http://${HOST_IP}:2111  (tablet: custom control server URL)"
 echo "authkey files  : $TS_RUNTIME/authkey-host.txt, $TS_RUNTIME/authkey-tablet.txt (0600; never print/commit)"
 echo "tablet APK     : run scripts/fetch-tailscale.sh --apk  (pinned 1.106.7)"
 echo "status         : $HERE/status.sh"

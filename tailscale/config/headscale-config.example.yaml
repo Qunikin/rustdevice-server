@@ -7,8 +7,8 @@
 # Scope: Headscale control server on plain HTTP over the LAN. No TLS, no MagicDNS, DERP not
 # validated (see docs/tailscale.md). Secrets are generated on first start in __RUNTIME_DIR__:
 # noise_private.key, derp_server_private.key, db.sqlite.
-server_url: http://__HOST_IP__:8080
-listen_addr: 0.0.0.0:8080
+server_url: http://__HOST_IP__:2111
+listen_addr: 0.0.0.0:2111
 metrics_listen_addr: 127.0.0.1:9091
 unix_socket: __RUNTIME_DIR__/headscale.sock
 unix_socket_permission: "0700"

@@ -3,7 +3,7 @@
 #
 # Why: userspace-networking tailscaled has no tailscale0 interface, so ONLY TCP is reachable
 # inbound (via `tailscale serve --tcp`). Kernel TUN gives a real tailscale0 with 100.64.0.1 and
-# lets local 0.0.0.0 TCP+UDP services (hbbs UDP 21116, RustDevice UDP 34381, Sunshine video
+# lets local 0.0.0.0 TCP+UDP services (hbbs UDP 2116, RustDevice UDP 34381, Sunshine video
 # UDP 47998-48000, DERP, ...) be reached over the tailnet directly.
 #
 # Run (user must type the sudo password; the agent does not):
@@ -116,5 +116,5 @@ echo "--- serve status (state carried over; forwards should still be listed) ---
 "$TAILSCALE" --socket="$ROOT_SOCKET" serve status 2>&1 | sed -n '1,6p' || true
 echo
 echo "Kernel TUN is up. Inbound TCP+UDP on 0.0.0.0 services is now reachable via $ipv4"
-echo "(e.g. hbbs 21116/UDP+TCP, RustDevice UDP 34381, Sunshine UDP 47998-48000)."
+echo "(e.g. hbbs 2116/UDP+TCP, RustDevice UDP 34381, Sunshine UDP 47998-48000)."
 echo "To revert to userspace: sudo kill \$(cat $ROOT_PID) ; then run: scripts/host-start.sh"

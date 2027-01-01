@@ -9,9 +9,18 @@ RustDevice Server is a modified version of [RustDesk Server](https://github.com/
 - `rustdevice-agent-server`: agent hub for device registration, delegated control and DSH/agent relay.
 - Tailnet/Headscale: optional self-hosted mesh control server for remote access.
 
+Starting `rustdevice-agent-server` starts and manages the host tailnet by default: Headscale on
+port 2111, a userspace tailscaled joined as `rustdevice-host`, `tailscale serve` forwards, and the
+schema-1 `debug/runtime/ts/tailnet.json` read by `GET /api/tailnet`. Opt out with `--no-tailnet`
+or `RUSTDEVICE_TAILNET_DISABLED=1`. The Headscale/Tailscale executables are not committed; provide
+them via `RUSTDEVICE_TAILNET_DIR`, a `tailnet/` directory next to the hub, or the repository
+`debug/tools/ts` / `tailscale/bin` layout. Missing binaries only log a warning and the hub
+continues. See [tailnet](docs/tailscale.md) for packaging, environment overrides and the 8080 to
+2111 migration.
+
 ## Ports
 
-Ports below are the target state after the pending migration (hbbs/hbbr 2114-2119, agent hub 2120, Headscale 2111):
+Current defaults (hbbs/hbbr 2114-2119, agent hub 2120, Headscale 2111):
 
 | Port | Service |
 | --- | --- |

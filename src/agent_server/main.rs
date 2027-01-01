@@ -12,6 +12,8 @@ mod agent;
 mod caps;
 mod dsh;
 mod tailnet;
+#[cfg(target_os = "linux")]
+mod tailnet_host;
 
 #[cfg(test)]
 mod tests;
@@ -65,6 +67,8 @@ struct Config {
     bind: IpAddr,
     port: u16,
     token: Option<String>,
+    /// Start the managed Headscale/tailscaled host tailnet unless explicitly opted out.
+    tailnet: bool,
 }
 
 struct AppState {
@@ -202,6 +206,18 @@ fn run(config: Config) -> Result<(), String> {
                 "disabled"
             }
         );
+        if config.tailnet {
+            #[cfg(target_os = "linux")]
+            {
+                tailnet_host::spawn_autostart();
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                println!("[tailnet] warning: managed tailnet is only supported on Linux; continuing without it");
+            }
+        } else {
+            println!("[tailnet] managed tailnet autostart disabled");
+        }
         axum::serve(listener, app)
             .await
             .map_err(|err| format!("server error: {err}"))
@@ -579,6 +595,16 @@ fn parse_config() -> Result<Config, String> {
     let mut token = std::env::var("RUSTDEVICE_AGENT_TOKEN")
         .ok()
         .filter(|value| !value.is_empty());
+    let mut tailnet = true;
+    if std::env::var("RUSTDEVICE_TAILNET_DISABLED")
+        .map(|value| env_truthy(&value))
+        .unwrap_or(false)
+        || std::env::var("RUSTDEVICE_TAILNET_AUTOSTART")
+            .map(|value| env_falsey(&value))
+            .unwrap_or(false)
+    {
+        tailnet = false;
+    }
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -603,6 +629,9 @@ fn parse_config() -> Result<Config, String> {
             "--token" => {
                 token = args.next().filter(|value| !value.is_empty());
             }
+            "--no-tailnet" => {
+                tailnet = false;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -619,15 +648,34 @@ fn parse_config() -> Result<Config, String> {
                 .to_owned(),
         );
     }
-    Ok(Config { bind, port, token })
+    Ok(Config {
+        bind,
+        port,
+        token,
+        tailnet,
+    })
+}
+
+fn env_truthy(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn env_falsey(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
 }
 
 fn print_help() {
     println!(
         "rustdevice-agent-server {}\n\n\
 RustDevice device-agent hub on port {DEFAULT_PORT}.\n\n\
-USAGE:\n  rustdevice-agent-server [--bind <ip>] [--port <port>] [--token <secret>]\n\n\
-OPTIONS:\n  --bind <ip>      Bind address (default 0.0.0.0 or RUSTDEVICE_AGENT_BIND)\n  --port <port>    Listen port (default 21122 or RUSTDEVICE_AGENT_PORT)\n  --token <secret> Shared agent token (required for non-loopback bind; also RUSTDEVICE_AGENT_TOKEN)\n  -h, --help       Show this help\n\n\
+USAGE:\n  rustdevice-agent-server [--bind <ip>] [--port <port>] [--token <secret>] [--no-tailnet]\n\n\
+OPTIONS:\n  --bind <ip>      Bind address (default 0.0.0.0 or RUSTDEVICE_AGENT_BIND)\n  --port <port>    Listen port (default 2120 or RUSTDEVICE_AGENT_PORT)\n  --token <secret> Shared agent token (required for non-loopback bind; also RUSTDEVICE_AGENT_TOKEN)\n  --no-tailnet     Do not start the managed Headscale/tailscaled host tailnet (also RUSTDEVICE_TAILNET_DISABLED=1)\n  -h, --help       Show this help\n\n\
 ENDPOINTS:\n  GET  /health\n  GET  /api/devices\n  GET  /api/dsh\n  GET  /api/agents\n  GET  /api/tailnet\n  POST /api/control\n  POST /api/host-action\n  WS   /ws/agent?device_id=...&role=client|dsh&token=...&name=...\n  GET  /dsh/<device_id>/?token=<hub-token>   (DSH web UI relay; sets a DSH relay cookie)\n  WS   /dsh/<device_id>/api/remote.mux      (DSH WebSocket relay)\n",
         AGENT_SERVER_VERSION
     );

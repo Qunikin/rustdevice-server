@@ -4,7 +4,7 @@
 # tailnet 100.x address; serve forwards tailnet:PORT -> 127.0.0.1:LOCAL_PORT.
 #
 # Defaults (override with args, format "PUBLIC:127.0.0.1:LOCAL"):
-#   21116 hbbs ID TCP, 21117 hbbr relay, 21118 hbbs websocket, 21122 agent hub,
+#   2116 hbbs ID TCP, 2117 hbbr relay, 2118 hbbs websocket, 2120 agent hub,
 #   21123 DSH bridge direct listener,
 #   47984/47989/47990/48010 Sunshine HTTPS/HTTP/Web UI/control (TCP only; Sunshine video
 #   UDP 47998-48000 cannot traverse userspace tailscaled).
@@ -17,10 +17,10 @@ set -euo pipefail
   || { echo "ERROR: tailscale is not Running; run scripts/host-start.sh first" >&2; exit 1; }
 
 DEFAULT_MAPPINGS=(
-  "21116:127.0.0.1:21116"
-  "21117:127.0.0.1:21117"
-  "21118:127.0.0.1:21118"
-  "21122:127.0.0.1:21122"
+  "2116:127.0.0.1:2116"
+  "2117:127.0.0.1:2117"
+  "2118:127.0.0.1:2118"
+  "2120:127.0.0.1:2120"
   "21123:127.0.0.1:21123"
   "47984:127.0.0.1:47984"
   "47989:127.0.0.1:47989"

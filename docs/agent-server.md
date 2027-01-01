@@ -1,6 +1,6 @@
-# RustDevice Agent Server (port 21122)
+# RustDevice Agent Server (port 2120)
 
-`rustdevice-agent-server` is the RustDevice control hub on service port **21122**.
+`rustdevice-agent-server` is the RustDevice control hub on service port **2120**.
 It complements the existing `hbbs` / `hbbr` rendezvous and relay servers. The hub is built from the
 main `rustdevice-server` package as the `rustdevice-agent-server` binary
 ([`src/agent_server/`](../src/agent_server/main.rs)) and shares the root `Cargo.toml`/`Cargo.lock`
@@ -24,7 +24,7 @@ The hub implements the DSH and delegated-control work described in the RustDevic
 cd rustdevice-server
 cargo build --release --bin rustdevice-agent-server
 RUSTDEVICE_AGENT_TOKEN='change-this-secret' ./target/release/rustdevice-agent-server \
-  --bind 0.0.0.0 --port 21122
+  --bind 0.0.0.0 --port 2120
 ```
 
 `cargo build --release` builds the hub together with `hbbs`, `hbbr` and `rustdesk-utils`.
@@ -32,7 +32,7 @@ RUSTDEVICE_AGENT_TOKEN='change-this-secret' ./target/release/rustdevice-agent-se
 For a local-only test (loopback, token optional):
 
 ```bash
-cargo run --bin rustdevice-agent-server -- --bind 127.0.0.1 --port 21122
+cargo run --bin rustdevice-agent-server -- --bind 127.0.0.1 --port 2120
 ```
 
 The server refuses to bind a non-loopback address without `--token` or
@@ -43,6 +43,20 @@ The hub was originally a standalone `agent-server/` Cargo project. It is now nat
 root package, so the shared `Cargo.lock` covers hbbs/hbbr as well as the hub. Its HTTP/WebSocket
 server uses axum 0.7 (`[[bin]]` target `rustdevice-agent-server`); hbbs/hbbr continue to use the
 existing dependencies, and the hub reports its compatible `0.1.0` version on `/health` and `--help`.
+
+## Managed host tailnet
+
+Starting the hub also starts and manages the host tailnet by default on a background thread:
+Headscale listening on `0.0.0.0:2111`, a userspace `tailscaled` joined as `rustdevice-host`,
+`tailscale serve` forwards for the RustDevice/Sunshine TCP ports, and the schema-1
+`tailnet.json` read by `GET /api/tailnet`. Opt out with `--no-tailnet` or
+`RUSTDEVICE_TAILNET_DISABLED=1` (`RUSTDEVICE_TAILNET_AUTOSTART=0` also works). The Headscale and
+Tailscale executables are not committed; the hub looks in `RUSTDEVICE_TAILNET_DIR`, a `tailnet/`
+directory next to the executable, or the repository `debug/tools/ts` / `tailscale/bin`. Missing
+executables or runtime directories are logged as a warning and the hub keeps running. Healthy
+processes, configs, keys and serve forwards are reused; a legacy Headscale config on port 8080 is
+migrated to 2111 in place and the host rejoins the same database. See
+[tailscale.md](tailscale.md) for the full runtime layout, environment overrides and packaging.
 
 ## API
 
@@ -159,13 +173,14 @@ A `role=dsh` bridge may also advertise the agents it hosts. `agents` is optional
 ### Tailnet enrollment
 
 `GET /api/tailnet` (Bearer auth, same token as `/api/dsh`; `401{"error":"unauthorized"}` otherwise) returns the
-host tailnet registry written by `rustdevice --tailnet start` so a RustDevice client can join the tailnet with its
-embedded `tailscaled` (userspace + SOCKS5) and route RustDesk through it.
+host tailnet registry written by the managed host tailnet (or `rustdevice --tailnet start`) so a
+RustDevice client can join the tailnet with its embedded `tailscaled` (userspace + SOCKS5) and
+route RustDesk through it.
 
 ```json
 {
   "schema": 1,
-  "controlUrl": "http://10.222.137.205:8080",
+  "controlUrl": "http://10.222.137.205:2111",
   "hostTailnetIp": "100.64.0.1",
   "enrollment": {"authKey": "hskey-auth-..."},
   "updatedAt": "2026-12-28T07:15:41Z"
@@ -173,7 +188,8 @@ embedded `tailscaled` (userspace + SOCKS5) and route RustDesk through it.
 ```
 
 - State file: `RUSTDEVICE_TAILNET_STATE` (default `../debug/runtime/ts/tailnet.json` relative to the hub cwd),
-  written 0600 by `rustdevice --tailnet` (`{"schema":1,"control_url","host_tailnet_ip","host_id",
+  or `RUSTDEVICE_TAILNET_RUNTIME/tailnet.json`; written 0600 by the managed host or
+  `rustdevice --tailnet` (`{"schema":1,"control_url","host_tailnet_ip","host_id",
   "enrollment":{"authkey_file"},"served_ports","updated_at"}`). The file holds **no key text**: `authkey_file`
   (absolute, or relative to the state file directory; `..` and symlinks rejected) is read on each request.
 - The file is read per request (no caching); missing / unreadable / malformed / oversized (>64 KiB) state yields a
@@ -237,7 +253,7 @@ or attaches to one using its launch URL). Its device appears in `GET /api/dsh`.
 The hub relays the bridge's local DSH UI:
 
 ```text
-http://<hub>:21122/dsh/<device-id>/?token=<hub-token>
+http://<hub>:2120/dsh/<device-id>/?token=<hub-token>
 ```
 
 - The first request validates the hub token, sets `rustdevice_dsh` (HttpOnly, scoped to `/dsh`,
@@ -300,7 +316,7 @@ http://<hub>:21122/dsh/<device-id>/?token=<hub-token>
   `height`, `sunshine_running`, `sunshine_ports`) alongside the four required keys; unknown keys
   or bad types/ranges still reject the whole document (previous value kept). Hub unit tests 22/22
   (11 existing + 11 new); loopback smoke 37 checks (`debug/tmp/r93_d2_smoke.mjs`); evidence
-  `debug/tmp/r93_agent_bridge_server.md`. No live 18646/21122 restart was performed for this
+  `debug/tmp/r93_agent_bridge_server.md`. No live 18646/2120 restart was performed for this
   change; the rebuilt binary is `rustdevice-server/target/release/rustdevice-agent-server`.
 - **0.5.5 — GNOME/Mutter extended display host capabilities**: `host_capabilities.virtual_display`
   additionally accepts the `gnome-mutter` backend and the optional extended-display keys `mode`
@@ -366,7 +382,7 @@ carried DSH stream traffic. Browser requests showed no errors after the manifest
 
 ```bash
 # run from rustdevice-server/
-node scripts/agent-server-smoke.mjs ws://127.0.0.1:21122 <token>
+node scripts/agent-server-smoke.mjs ws://127.0.0.1:2120 <token>
 ```
 
 The script connects client agents for a target and a coordinator plus a `dsh` agent, verifies the
@@ -381,7 +397,7 @@ For the 0.5.3 agent listing and relay forwarding, run the loopback smoke from th
 node debug/tmp/r93_d2_smoke.mjs
 ```
 
-It spawns its own hub on a free loopback port (never the live 21122/18646), registers a fake
+It spawns its own hub on a free loopback port (never the live 2120/18646), registers a fake
 `role=dsh` bridge with agents, checks `/api/agents`, `/api/dsh` agents, invalid/cleared lists, auth,
 `/dsh/<id>/codex/...` and legacy `/dsh/<id>/...` relay paths (37 checks).
 

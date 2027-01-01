@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 use super::{bearer_token, is_authorized, unauthorized, ApiError, ApiResult, AppState};
 
 pub(crate) const TAILNET_STATE_ENV: &str = "RUSTDEVICE_TAILNET_STATE";
+pub(crate) const TAILNET_RUNTIME_ENV: &str = "RUSTDEVICE_TAILNET_RUNTIME";
 pub(crate) const DEFAULT_TAILNET_STATE_PATH: &str = "../debug/runtime/ts/tailnet.json";
 const MAX_TAILNET_STATE_BYTES: usize = 64 * 1024;
 // The authkey itself is at most 256 bytes; allow surrounding whitespace/newline in the file.
@@ -56,14 +57,32 @@ fn tailnet_unavailable() -> ApiError {
 }
 
 fn tailnet_state_path() -> PathBuf {
-    tailnet_state_path_from(std::env::var(TAILNET_STATE_ENV).ok().as_deref())
+    let state = std::env::var(TAILNET_STATE_ENV).ok();
+    let runtime = std::env::var(TAILNET_RUNTIME_ENV).ok();
+    tailnet_state_path_from_env(state.as_deref(), runtime.as_deref())
 }
 
 /// Resolves the state path from the optional env override; the default is relative to the hub
 /// working directory.
+#[cfg(test)]
 pub(crate) fn tailnet_state_path_from(env: Option<&str>) -> PathBuf {
-    env.filter(|value| !value.trim().is_empty())
+    tailnet_state_path_from_env(env, None)
+}
+
+/// `RUSTDEVICE_TAILNET_STATE` wins; otherwise an explicit `RUSTDEVICE_TAILNET_RUNTIME` keeps the
+/// managed host's state next to its runtime so isolated runtimes stay isolated.
+pub(crate) fn tailnet_state_path_from_env(
+    state_env: Option<&str>,
+    runtime_env: Option<&str>,
+) -> PathBuf {
+    state_env
+        .filter(|value| !value.trim().is_empty())
         .map(PathBuf::from)
+        .or_else(|| {
+            runtime_env
+                .filter(|value| !value.trim().is_empty())
+                .map(|runtime| PathBuf::from(runtime).join("tailnet.json"))
+        })
         .unwrap_or_else(|| PathBuf::from(DEFAULT_TAILNET_STATE_PATH))
 }
 
