@@ -67,12 +67,17 @@ struct Config {
     bind: IpAddr,
     port: u16,
     token: Option<String>,
+    /// Alternate Bearer credential: the deployment's RustDesk client public key. Same value as
+    /// the clients' RustDesk `key` option, so new clients need no manual hub token.
+    auth_key: Option<String>,
     /// Start the managed Headscale/tailscaled host tailnet unless explicitly opted out.
     tailnet: bool,
 }
 
 struct AppState {
     token: Option<String>,
+    /// Alternate Bearer credential accepted for the same endpoints as `token`.
+    auth_key: Option<String>,
     registry: Mutex<Registry>,
     relay: RelayState,
     control_requests: Mutex<HashMap<String, ControlRecord>>,
@@ -187,8 +192,10 @@ fn run(config: Config) -> Result<(), String> {
             .await
             .map_err(|err| format!("failed to bind {addr}: {err}"))?;
         let token_enabled = config.token.is_some();
+        let key_auth_enabled = config.auth_key.is_some();
         let state = Arc::new(AppState {
             token: config.token,
+            auth_key: config.auth_key,
             registry: Mutex::new(Registry::default()),
             relay: RelayState::default(),
             control_requests: Mutex::new(HashMap::new()),
@@ -206,6 +213,11 @@ fn run(config: Config) -> Result<(), String> {
                 "disabled"
             }
         );
+        if key_auth_enabled {
+            println!(
+                "[auth] client public-key Bearer enabled (same RustDesk key used by clients)"
+            );
+        }
         if config.tailnet {
             #[cfg(target_os = "linux")]
             {
@@ -547,12 +559,18 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 fn is_authorized(state: &AppState, token: Option<&str>) -> bool {
-    match &state.token {
-        None => true,
-        Some(expected) => token
-            .map(|actual| tokens_match(actual, expected))
-            .unwrap_or(false),
-    }
+    let Some(expected) = state.token.as_deref() else {
+        return true;
+    };
+    let Some(actual) = token else {
+        return false;
+    };
+    tokens_match(actual, expected)
+        || state
+            .auth_key
+            .as_deref()
+            .map(|key| tokens_match(actual, key))
+            .unwrap_or(false)
 }
 
 fn tokens_match(actual: &str, expected: &str) -> bool {
@@ -586,6 +604,47 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+const AUTH_KEY_FILE_ENV: &str = "RUSTDEVICE_AGENT_AUTH_KEY_FILE";
+
+/// Load the alternate Bearer credential: the RustDesk public key (id_ed25519.pub) whose value is
+/// also the clients' RustDesk `key` option. An explicit --auth-key-file / env path must be
+/// readable and non-empty; otherwise ./id_ed25519.pub is used when present. Disabled with
+/// --no-key-auth. The key is never logged.
+fn read_client_auth_key(explicit: Option<&str>) -> Result<Option<String>, String> {
+    let configured = explicit
+        .filter(|path| !path.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var(AUTH_KEY_FILE_ENV)
+                .ok()
+                .filter(|path| !path.trim().is_empty())
+        });
+    let path = match configured {
+        Some(path) => std::path::PathBuf::from(path),
+        None => {
+            let candidate = std::path::PathBuf::from("id_ed25519.pub");
+            if candidate.is_file() {
+                candidate
+            } else {
+                return Ok(None);
+            }
+        }
+    };
+    let text = std::fs::read_to_string(&path)
+        .map_err(|err| format!("cannot read client auth key file {}: {err}", path.display()))?;
+    let key = text.trim().to_owned();
+    if key.is_empty() {
+        return Err(format!("client auth key file {} is empty", path.display()));
+    }
+    if key.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err(format!(
+            "client auth key file {} must contain one key without whitespace",
+            path.display()
+        ));
+    }
+    Ok(Some(key))
+}
+
 fn parse_config() -> Result<Config, String> {
     let mut bind = std::env::var("RUSTDEVICE_AGENT_BIND").unwrap_or_else(|_| "0.0.0.0".to_owned());
     let mut port = std::env::var("RUSTDEVICE_AGENT_PORT")
@@ -596,6 +655,8 @@ fn parse_config() -> Result<Config, String> {
         .ok()
         .filter(|value| !value.is_empty());
     let mut tailnet = true;
+    let mut auth_key_file: Option<String> = None;
+    let mut key_auth = true;
     if std::env::var("RUSTDEVICE_TAILNET_DISABLED")
         .map(|value| env_truthy(&value))
         .unwrap_or(false)
@@ -629,6 +690,15 @@ fn parse_config() -> Result<Config, String> {
             "--token" => {
                 token = args.next().filter(|value| !value.is_empty());
             }
+            "--auth-key-file" => {
+                auth_key_file = Some(
+                    args.next()
+                        .ok_or_else(|| "--auth-key-file requires a path".to_owned())?,
+                );
+            }
+            "--no-key-auth" => {
+                key_auth = false;
+            }
             "--no-tailnet" => {
                 tailnet = false;
             }
@@ -648,10 +718,16 @@ fn parse_config() -> Result<Config, String> {
                 .to_owned(),
         );
     }
+    let auth_key = if key_auth {
+        read_client_auth_key(auth_key_file.as_deref())?
+    } else {
+        None
+    };
     Ok(Config {
         bind,
         port,
         token,
+        auth_key,
         tailnet,
     })
 }
@@ -674,8 +750,8 @@ fn print_help() {
     println!(
         "rustdevice-agent-server {}\n\n\
 RustDevice device-agent hub on port {DEFAULT_PORT}.\n\n\
-USAGE:\n  rustdevice-agent-server [--bind <ip>] [--port <port>] [--token <secret>] [--no-tailnet]\n\n\
-OPTIONS:\n  --bind <ip>      Bind address (default 0.0.0.0 or RUSTDEVICE_AGENT_BIND)\n  --port <port>    Listen port (default 2120 or RUSTDEVICE_AGENT_PORT)\n  --token <secret> Shared agent token (required for non-loopback bind; also RUSTDEVICE_AGENT_TOKEN)\n  --no-tailnet     Do not start the managed Headscale/tailscaled host tailnet (also RUSTDEVICE_TAILNET_DISABLED=1)\n  -h, --help       Show this help\n\n\
+USAGE:\n  rustdevice-agent-server [--bind <ip>] [--port <port>] [--token <secret>] [--auth-key-file <path>] [--no-key-auth] [--no-tailnet]\n\n\
+OPTIONS:\n  --bind <ip>      Bind address (default 0.0.0.0 or RUSTDEVICE_AGENT_BIND)\n  --port <port>    Listen port (default 2120 or RUSTDEVICE_AGENT_PORT)\n  --token <secret> Shared agent token (required for non-loopback bind; also RUSTDEVICE_AGENT_TOKEN)\n  --auth-key-file <path>\n                   Accept the RustDesk client public key (id_ed25519.pub, same value as the\n                   client RustDesk `key` option) as an alternate Bearer (also\n                   RUSTDEVICE_AGENT_AUTH_KEY_FILE; defaults to ./id_ed25519.pub when present)\n  --no-key-auth    Disable the client public-key Bearer\n  --no-tailnet     Do not start the managed Headscale/tailscaled host tailnet (also RUSTDEVICE_TAILNET_DISABLED=1)\n  -h, --help       Show this help\n\n\
 ENDPOINTS:\n  GET  /health\n  GET  /api/devices\n  GET  /api/dsh\n  GET  /api/agents\n  GET  /api/tailnet\n  POST /api/control\n  POST /api/host-action\n  WS   /ws/agent?device_id=...&role=client|dsh&token=...&name=...\n  GET  /dsh/<device_id>/?token=<hub-token>   (DSH web UI relay; sets a DSH relay cookie)\n  WS   /dsh/<device_id>/api/remote.mux      (DSH WebSocket relay)\n",
         AGENT_SERVER_VERSION
     );

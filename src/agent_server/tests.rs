@@ -19,8 +19,8 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use super::{
-    clear_dsh_state, list_agents, list_dsh, send_host_action, unregister, AppState, DeviceEntry,
-    Registry, RelayState, RoleConnection,
+    clear_dsh_state, is_authorized, list_agents, list_dsh, read_client_auth_key, send_host_action,
+    unregister, AppState, DeviceEntry, Registry, RelayState, RoleConnection,
 };
 use crate::agent::{parse_dsh_agent, HostActionRequest, MAX_LAST_ERROR_CHARS};
 use crate::caps::{parse_host_capabilities, MAX_CAPABILITIES_BYTES};
@@ -521,8 +521,13 @@ fn test_state() -> AppState {
 }
 
 fn test_state_with_token(token: Option<&str>) -> AppState {
+    test_state_with_auth(token, None)
+}
+
+fn test_state_with_auth(token: Option<&str>, auth_key: Option<&str>) -> AppState {
     AppState {
         token: token.map(str::to_owned),
+        auth_key: auth_key.map(str::to_owned),
         registry: Mutex::new(Registry::default()),
         relay: RelayState::default(),
         control_requests: Mutex::new(HashMap::new()),
@@ -1119,6 +1124,95 @@ fn dsh_device_summary_serializes_agents_verbatim_and_keeps_other_fields() {
     let object = value.as_object().expect("object");
     assert!(!object.contains_key("direct"));
     assert!(!object.contains_key("agent"));
+}
+
+#[test]
+fn rustdesk_public_key_is_an_alternate_bearer() {
+    let state = test_state_with_auth(Some("hub-secret"), Some("rustdesk-client-key"));
+    // The explicit shared token keeps working.
+    assert!(is_authorized(&state, Some("hub-secret")));
+    // The RustDesk public key (clients' `key` option) is the automatic credential.
+    assert!(is_authorized(&state, Some("rustdesk-client-key")));
+    assert!(!is_authorized(&state, Some("wrong")));
+    assert!(!is_authorized(&state, None));
+    // A hub without a token remains open, matching the pre-existing loopback behavior.
+    assert!(is_authorized(&test_state(), None));
+
+    // `--no-key-auth` leaves only the explicit token.
+    let token_only = test_state_with_auth(Some("hub-secret"), None);
+    assert!(is_authorized(&token_only, Some("hub-secret")));
+    assert!(!is_authorized(&token_only, Some("rustdesk-client-key")));
+}
+
+#[tokio::test]
+async fn rustdesk_public_key_authorizes_api_listings_and_host_actions() {
+    let state = Arc::new(test_state_with_auth(
+        Some("hub-secret"),
+        Some("rustdesk-client-key"),
+    ));
+    let mut rx = insert_dsh_device(&state, "dev-key", "conn-key", Vec::new());
+
+    let response = list_dsh(bearer_headers("rustdesk-client-key"), State(state.clone()))
+        .await
+        .expect("public key authorizes /api/dsh");
+    let ids: Vec<&str> = response.0["devices"]
+        .as_array()
+        .expect("devices")
+        .iter()
+        .filter_map(|device| device["deviceId"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["dev-key"]);
+
+    let response = send_host_action(
+        bearer_headers("rustdesk-client-key"),
+        State(state.clone()),
+        Json(HostActionRequest {
+            device_id: "dev-key".to_owned(),
+            action: "mute".to_owned(),
+        }),
+    )
+    .await
+    .expect("public key authorizes host actions");
+    assert_eq!(response.0["delivered"], json!(true));
+    let forwarded = rx.try_recv().expect("bridge receives host_action");
+    let message: Value = serde_json::from_str(&forwarded).expect("json message");
+    assert_eq!(message, json!({ "type": "host_action", "action": "mute" }));
+
+    for headers in [HeaderMap::new(), bearer_headers("wrong")] {
+        let (status, _) = list_dsh(headers, State(state.clone()))
+            .await
+            .expect_err("invalid credential");
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[test]
+fn client_auth_key_file_trims_and_validates() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!(
+        "rustdevice-agent-auth-key-{}-{stamp}.pub",
+        std::process::id()
+    ));
+    let label = path.to_string_lossy().into_owned();
+
+    std::fs::write(&path, "  rustdesk-client-key\n").expect("write key");
+    assert_eq!(
+        read_client_auth_key(Some(label.as_str())).expect("valid key file"),
+        Some("rustdesk-client-key".to_owned())
+    );
+
+    std::fs::write(&path, "   \n").expect("write empty key");
+    assert!(read_client_auth_key(Some(label.as_str())).is_err());
+
+    std::fs::write(&path, "key with spaces").expect("write malformed key");
+    assert!(read_client_auth_key(Some(label.as_str())).is_err());
+
+    let missing = format!("{label}.missing");
+    assert!(read_client_auth_key(Some(missing.as_str())).is_err());
+    let _ = std::fs::remove_file(&path);
 }
 
 #[tokio::test]

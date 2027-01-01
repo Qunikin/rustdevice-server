@@ -39,6 +39,30 @@ The server refuses to bind a non-loopback address without `--token` or
 `RUSTDEVICE_AGENT_TOKEN`. Put the port behind TLS/WireGuard or a TLS-terminating reverse proxy
 before exposing it to untrusted networks.
 
+### Authentication
+
+All `/api/*` endpoints, the `/ws/agent` WebSocket (both `role=client` and `role=dsh`), and the
+`/dsh/<id>/?token=...` relay entry accept either of two Bearer credentials:
+
+- the explicit shared token from `--token` / `RUSTDEVICE_AGENT_TOKEN` (unchanged); or
+- the deployment's **RustDesk public key**, i.e. the contents of the hbbs `id_ed25519.pub`, which
+  is the same value every RustDevice client already has as its RustDesk `key` option.
+
+The second form lets the RustDevice client and the host agent bridge authenticate automatically
+after the hub address is derived from the ID-server option, without a manually configured
+`rustdevice-dsh-token`. The hub looks for the key in this order: `--auth-key-file <path>`, then
+`RUSTDEVICE_AGENT_AUTH_KEY_FILE`, then `./id_ed25519.pub` when present. Use `--no-key-auth` to
+disable the alternate credential (for example when the hub is managed only with an explicit
+token). An explicitly configured file must be readable and contain one non-empty key; the key is
+never logged.
+
+**Security tradeoff:** the public key is shared with every client (it is the RustDesk server key,
+not a per-user secret). Anyone who can read it can authenticate to the hub with the same
+privileges as the shared token. That is the intended deployment model on a trusted LAN/VPN, but
+do not expose port 2120 to untrusted networks. Rotating the hbbs key pair (and updating clients)
+invalidates old key credentials; rotating the explicit `--token` still invalidates that token.
+The explicit token remains accepted for deployments that want a separate credential.
+
 The hub was originally a standalone `agent-server/` Cargo project. It is now native source in the
 root package, so the shared `Cargo.lock` covers hbbs/hbbr as well as the hub. Its HTTP/WebSocket
 server uses axum 0.7 (`[[bin]]` target `rustdevice-agent-server`); hbbs/hbbr continue to use the
@@ -60,7 +84,7 @@ migrated to 2111 in place and the host rejoins the same database. See
 
 ## API
 
-All `/api/*` calls use `Authorization: Bearer <token>` when a token is configured.
+All `/api/*` calls use `Authorization: Bearer <token>` when a token is configured; the RustDesk public key is accepted as an alternate Bearer as described under Authentication.
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -369,6 +393,7 @@ carried DSH stream traffic. Browser requests showed no errors after the manifest
 - Browser UI actions that rely on DSH's OAuth callback/origin (external account login) may need
   additional allowed authorities on the DSH host; the default local/chat UI works through the relay.
 - The hub token is shared by agents and the browser relay entry. Rotate it like a server credential.
+- The alternate client public-key credential is also shared with every RustDesk client (see Authentication); rotate the hbbs key pair to revoke it.
 - Multi-agent support is bridge-side: the hub validates/exposes `agents` and forwards agent-prefixed
   subpaths (e.g. `/dsh/<id>/codex/...` → `/codex/...`), but the bridge owns the actual Codex page and
   routing. A pre-0.5.3 bridge reports no agents and keeps serving only the DSH web UI.

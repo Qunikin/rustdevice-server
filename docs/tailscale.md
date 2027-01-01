@@ -332,11 +332,13 @@ network:
   47998-48000, DERP) use the kernel-TUN fallback on the host (below); on Android a VPN service
   would be needed (the very thing the new direction avoids) — evaluate TCP relay vs. TUN for the
   Android side in the client task.
-- **DSH hub URL**: the app's existing `Settings → RustDevice DSH relay → DSH hub URL`
-  (`rustdevice-dsh-hub`) can be pointed at `http://100.64.0.1:2120` to force the Agent/DSH page
-  through the tailnet; the bridge's `/api/dsh` `direct.urls` only include `100.64.0.1` after the
-  bridge (re)starts with the tailnet up or with `--direct-advertise 100.64.0.1`. Neither was
-  changed in 0.5.3-F; the direct listener's `/health` and token-gated UI work on `100.64.0.1:21123`.
+- **DSH hub URL**: since 0.6.2 the app has no manual DSH relay settings card; the hub URL is derived
+  automatically from the RustDesk ID/deployment server address, and auth comes from
+  `rustdevice-dsh-token` or the RustDesk server key. To use the tailnet address, point the client's
+  deployment server at `100.64.0.1` (or set the host bridge's derived hub via the same server
+  options). The bridge's `/api/dsh` `direct.urls` only include `100.64.0.1` after the bridge
+  (re)starts with the tailnet up or with `--direct-advertise 100.64.0.1`; this part was unchanged
+  in 0.5.3-F, and the direct listener's `/health` and token-gated UI work on `100.64.0.1:21123`.
 - `host_capabilities` / `/api/dsh` have **no** tailnet fields in 0.5.3-F (frozen caps contract);
   adding e.g. a tailnet online/IP hint is a follow-up (tailnet-host/tailnet-client).
 
